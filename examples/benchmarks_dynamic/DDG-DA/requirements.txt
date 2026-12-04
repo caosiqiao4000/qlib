@@ -1,1 +1,4 @@
-torch==1.10.0 
+# DDG-DA only needs CPU PyTorch (see "Requirements" in README.md).
+# The legacy pin `torch==1.10.0` has no wheels for Python 3.10+; on Python 3.12/3.13
+# the oldest available build is 2.2.0, so use a floor instead of an exact pin.
+torch>=2.2
