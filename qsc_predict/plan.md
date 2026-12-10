@@ -1,0 +1,434 @@
+# Plan: A-share daily valuation factors as qlib bins, and the tests that prove them right
+
+Scope: the six custom factors produced by `qsc_predict/AkShareObtainFinacialData.py` and inspected by
+`qsc_predict/check_financial_data.py`. Work top to bottom: sections 1-3 define the contract, section 4
+records where the pipeline actually stands, section 5 lists defects that block testing, section 6 is the
+test plan with acceptance criteria, and sections 7-8 are the checklist and the definition of done.
+
+Everything below was read from the code or measured from the data on 2026-12-09. Numbers marked
+"baseline" come from the 404-instrument snapshot of 2026-12-08 and will move as the fetch completes;
+re-measure and update them rather than trusting them blindly.
+
+---
+
+## 1. Pipeline stages
+
+| Stage | Command | Reads | Writes |
+|---|---|---|---|
+| fetch | `... AkShareObtainFinacialData.py fetch` | qlib `features/*/close.day.bin`, `factor.day.bin`, `instruments/all.txt`, cninfo, Sina, Eastmoney | `data/financial/shares/<SYMBOL>.csv`, `quarterly/<SYMBOL>.csv`, `daily/<SYMBOL>.csv`, `_skips.txt`, `_errors.txt` |
+| dump | `... AkShareObtainFinacialData.py dump` | `data/financial/daily/*.csv`, `calendars/day.txt` | `<qlib_dir>/features/<symbol>/<field>.day.bin` |
+| all | `... AkShareObtainFinacialData.py all` | the two above | the two above |
+| status | `... AkShareObtainFinacialData.py status` | the three cache dirs | stdout counts |
+| inspect | `python qsc_predict/check_financial_data.py` | cache + bins | stdout report (six sections) |
+| read-back | `python qsc_predict/_verify_bins.py <root> SYMBOL...` | bins via qlib | stdout values |
+
+Interpreter split matters: `fetch`/`dump`/`all`/`status`/`check_financial_data.py` need only pandas, numpy
+and akshare, so they run in the akshare env; `_verify_bins.py` imports qlib and must run in the qlib env.
+
+```
+PY_AK   = D:/ProgramData/miniconda3/envs/akshare/python.exe
+PY_QLIB = d:/ProgramData/miniconda3/envs/qlib/python.exe
+QLIBDIR = C:\Users\25441\.qlib\qlib_data\cn_data
+CACHE   = f:/treaWorkSpace/Qlib/data/financial
+```
+
+Because `REPO_ROOT` is derived from `Path(__file__).resolve().parent.parent`, commands must be run from
+anywhere but with the script path, e.g.:
+
+```
+%PY_AK% qsc_predict/AkShareObtainFinacialData.py status
+```
+
+---
+
+## 2. Factor specification
+
+Let `close_t` be the unadjusted close, `S_t` the total share capital, `F_t` the float share capital,
+`M_t = close_t * S_t` the total market cap, `NP^ttm` the trailing-four-quarter net profit attributable to
+the parent, `EQ` the parent equity, `REV^ttm` the trailing-four-quarter total operating revenue, `g` the
+year-on-year growth of `NP^ttm` **expressed as a percent number** (30% is 30, not 0.30).
+
+| qlib field | Chinese | Formula | Unit | Direction |
+|---|---|---|---|---|
+| `pe_ttm` | 市盈率 (TTM) | `M_t / NP^ttm` | 倍 (x) | lower is cheaper |
+| `peg` | PEG | `pe_ttm / g`, only when `pe_ttm > 0` and `g > 0` | dimensionless | lower is cheaper per unit of growth |
+| `pb` | 市净率 | `M_t / EQ` | 倍 (x) | lower is cheaper |
+| `circ_mv` | 流通市值 | `close_t * F_t` | CNY (元) | not a value signal; a size/liquidity proxy, smaller = small-cap tilt |
+| `ps_ttm` | 市销率 (TTM) | `M_t / REV^ttm` | 倍 (x) | lower is cheaper |
+| `main_margin_q` | 季度主营利润率 | `100 * (REV_q - COST_q - TAX_q) / REV_q` | percent (70.70 means 70.70%) | higher is better |
+
+qlib expression names are the field names unchanged (`$pe_ttm`, `$peg`, `$pb`, `$circ_mv`, `$ps_ttm`,
+`$main_margin_q`). No registration step is needed; qlib resolves an unknown `$field` by reading
+`features/<instrument>/<field>.day.bin`.
+
+Bin path, lowercased on both components:
+
+```
+<qlib_dir>/features/sh600519/pe_ttm.day.bin
+<qlib_dir>/features/sh600519/peg.day.bin
+<qlib_dir>/features/sh600519/pb.day.bin
+<qlib_dir>/features/sh600519/circ_mv.day.bin
+<qlib_dir>/features/sh600519/ps_ttm.day.bin
+<qlib_dir>/features/sh600519/main_margin_q.day.bin
+```
+
+Coverage window: intended start `2011-01-01` (`DEFAULT_START`), end = last trading day in
+`calendars/day.txt`. Each bin is truncated to its own first and last non-null value, so a bin that starts
+in 2015 simply has a larger `start_index`; interior gaps are stored as float32 NaN.
+
+### 2.1 pe_ttm — PE (TTM)
+
+Raw inputs: `M_t` from `close` and total share capital; `NP^ttm` from the Eastmoney profit sheet,
+`PARENT_NETPROFIT`, YTD-differenced to single quarters, then 4-quarter rolling sum.
+
+Implementation: `total_mv = close * total_shares`; `pe_ttm = total_mv / np_ttm.where(np_ttm != 0)`.
+Only exact zero is excluded. Negative earnings therefore produce a **negative PE** (17.53% of rows in the
+baseline), which is deliberate: PE is signed information, and consumers filter with `$pe_ttm > 0` or use
+`Rank`/`Sign` explicitly. Infinities are replaced with NaN. Pre-announcement days are NaN by construction.
+Edge cases: `np_ttm` missing (no statement data, pre-listing) gives NaN; a balance-sheet-only failure does
+not affect PE.
+
+### 2.2 peg — PEG
+
+Raw inputs: `pe_ttm` above and `g = (NP^ttm_t / NP^ttm_{t-4q} - 1) * 100`, guarded by
+`np_ttm.shift(4) > 0`.
+
+Implementation: `peg = pe_ttm / growth.where(growth > 0)`, then `peg.where(pe_ttm > 0)`.
+
+Two guards, both required: growth must be strictly positive and PE must be strictly positive. This is why
+baseline coverage is only 45.25% — it is a structural property, not a data gap. The result is always in
+`(0, +inf)`; there is no clipping, so a 3% grower with PE 60 yields PEG 20 and the flags section counts
+PEG above 100 separately. Edge cases: `g` NaN, `g <= 0`, `pe_ttm <= 0` all give NaN. PEG must never be
+read as "missing data"; it means "not defined for this firm".
+
+### 2.3 pb — 市净率
+
+Raw inputs: `M_t` and `EQ` (`TOTAL_PARENT_EQUITY` from the Eastmoney balance sheet, PIT-aligned, not TTM).
+
+Implementation: `pb = total_mv / equity.where(equity > 0)`. Strictly positive equity only, so zero and
+negative equity (insolvent issuers) give NaN rather than a meaningless negative ratio.
+Edge cases: if the balance sheet fetch returns nothing, `fetch_quarterly` still succeeds with an all-NaN
+`equity` column, so `pb` is entirely NaN for that instrument while PE/PS/margin survive; the field-level
+coverage table is the way to spot this. Financial issuers have equity, so they are covered.
+
+### 2.4 circ_mv — 流通市值
+
+Raw inputs: unadjusted close `close_t = $close / $factor` (this is why no price download is needed) and
+float share capital `F_t` from cninfo `已流通股份` (unit 万股, multiplied by 1e4).
+
+Implementation: `circ_mv = close * float_shares`, with no ratio guard.
+
+Series construction: `_step_series` sorts by date, keeps the last record per date, then
+`reindex(union).ffill().bfill()`. The `bfill` back-propagates the earliest known share count to earlier
+trading days so the left edge of history is not NaN; that is an approximation for pre-IPO days but the
+window starts at 2011, long after listing for the universe.
+
+Edge cases: `factor == 0` gives NaN close; `已流通股份 <= 0` is nulled at source then forward-filled from the
+last valid value, falling back to `total_shares` when the float column is empty; the Sina fallback sets
+`total_shares = float_shares`, so for those names `circ_mv` stays exact while PE/PB/PS are computed on a
+float-capital basis and are understated. Unit is CNY; divide by `1e8` in expressions to read 亿元.
+
+### 2.5 ps_ttm — 市销率 (TTM)
+
+Raw inputs: `M_t` and `REV^ttm`, where revenue is `TOTAL_OPERATE_INCOME` with a per-cell fallback to
+`OPERATE_INCOME`.
+
+Implementation: `ps_ttm = total_mv / rev_ttm.where(rev_ttm > 0)`. Zero and negative revenue give NaN.
+Financial issuers do report total operating income, so PS exists for banks and insurers, but the number is
+not comparable across sectors — do not rank PS without a sector neutralisation.
+
+### 2.6 main_margin_q — 季度主营利润率
+
+Raw inputs: single-quarter `REV_q`, `COST_q` (`OPERATE_COST`), `TAX_q` (`OPERATE_TAX_ADD`, `fillna(0)`).
+
+Implementation: `margin_q = (profit_q / rev_q.where(rev_q > 0)) * 100` where
+`profit_q = SQ(REV) - SQ(COST) - SQ(TAX)` and `SQ` is the YTD-to-single-quarter conversion.
+
+Unit is percent, not a fraction. The field is quarterly but is emitted on every trading day: it is
+forward-filled from the announcement date, so it steps four times a year. Edge cases: financial-sector
+issuers have no `OPERATE_COST` line, so the column is NaN for them (verified: `SH601318` is NaN on every
+date) — that is correct behaviour, not a bug; a missing tax column becomes 0 rather than NaN; the first
+row of an instrument whose history does not start in Q1 keeps its YTD value as if it were single-quarter
+(one bad quarter per instrument, at the very start of vendor history).
+
+---
+
+## 3. Shared mechanics
+
+**PIT alignment.** `report_date` is the quarter end. The announcement date is
+`NOTICE_DATE` if it is plausible, i.e. `report_date <= NOTICE_DATE <= statutory_deadline + 15 days`,
+otherwise the statutory deadline itself (`Q1 04-30`, `H1 08-31`, `Q3 10-31`, annual `04-30` of the
+following year). Then `lag` calendar days are added (default 1, `max(lag, 0)`). This exists because
+Eastmoney's `NOTICE_DATE` is shifted one year earlier for reports before 2012: 浦发银行 2011 PE reads
+13.96 raw and 10.19 after the plausibility test. `_pit_series` then forward-fills only — no `bfill` — so
+nothing is visible before it was announced.
+
+**YTD to single quarter.** On a complete quarter grid, `SQ_t = CUM_t - CUM_{t-1}` when the previous row is
+the immediately preceding quarter, and `SQ_t = CUM_t` for Q1. Q4 is differenced against Q3, which is
+correct because `qnum` is `DatetimeIndex.quarter` in `1..4`. A missing quarter is padded as NaN, which
+poisons that quarter and the one after it; the year-end quarter recovers because annual cumulative minus
+the valid Q3 cumulative is still the standalone Q4 (but four consecutive TTM windows are lost).
+
+**TTM.** `rolling(4, min_periods=4).sum()` on single-quarter values, so the first three quarters of any
+history are NaN and a single missing quarter kills four consecutive TTM windows.
+
+**Share capital.** cninfo `stock_share_change_cninfo` gives `总股本` and `已流通股份` in 万股; both are
+multiplied by 1e4 and non-positive values are nulled. Sina `stock_zh_a_daily.outstanding_share` is the
+fallback and only provides the float count.
+
+**Bin writer.** float32 little-endian, element 0 is the 0-based index into `calendars/day.txt`, the rest
+are values. Written to `<name>.tmp` then `os.replace`, so a reader never sees a partial file. The window is
+first-valid date to last-valid date inclusive.
+
+**Destructive interaction.** `scripts/dump_bin.py dump_all` on the same dataset wipes `features/` and
+therefore deletes every factor bin. This has already happened twice (2026-12-08 12:37 and 2026-12-09
+10:10). Rule: after any price-data rebuild, re-run `dump` before using the factors.
+
+---
+
+## 4. Current state (measured 2026-12-09, 10:20 local)
+
+| Item | Value |
+|---|---|
+| qlib dataset | 6,181 instruments in `instruments/all.txt`, 6,526 calendar days ending 2026-12-08 |
+| eligible universe | 5,497 symbols (`SH60`, `SH68`, `SZ00`, `SZ30`, end date >= 2011-01-01) |
+| fetch: share CSVs | 3,732 |
+| fetch: quarterly CSVs | 3,722 |
+| fetch: daily CSVs | 3,719 |
+| fetch: skips | 220, all `no share capital / reports (JSONDecodeError)` |
+| fetch: errors file | 1 stale line (`SH600005 KeyError '公告日期'`, written before the skip patch) |
+| fetch: progress | 3,952 of 5,497 processed (71.9%), about 1,545 symbols remaining |
+| fetch: process | not running; the last run stopped at 3,500/5,053 on the 10:16 log line |
+| dump: factor bins | **0** for all six fields; the 2026-12-09 10:10 rebuild wiped the 2,415 written on 2026-12-07 |
+
+Baseline quality from the 404-instrument snapshot (re-measure after the fetch completes): 1,517,331 rows,
+2011-01-04 to 2026-12-04, 1,343 / 3,800 / 3,865 rows per instrument (min/median/max); coverage `pe_ttm`
+100.00%, `peg` 45.25%, `pb` 99.32%, `circ_mv` 100.00%, `ps_ttm` 99.97%, `main_margin_q` 98.24%;
+`pe_ttm` median 23.14 with 17.53% negative; 2,015 rows above PE 5,000; 4,954 rows with PEG above 100;
+577 rows with `|main_margin_q| > 200`; zero `pb < 0`; zero `circ_mv <= 0`; 177 bins reconciled across 30
+sampled instruments with zero mismatches and 3 absent.
+
+What is still missing before the factor set counts as done:
+
+1. About 1,545 symbols unfetched, plus confirmation that the 220 skips are genuinely delisted and not a
+   transient Sina outage (all 220 carry `JSONDecodeError`, which is also the transient-failure signature).
+2. Zero factor bins in the live dataset — a full `dump` is required, and again after every price rebuild.
+3. `all` is currently broken (see section 5), so the two-step flow is the only reliable path.
+4. No unit tests exist for the conversions or the guards.
+5. `check_financial_data.py` has a hard-coded 2026-12 tail cutoff and no per-year pass/fail logic.
+6. The baseline table in this document still describes 404 instruments, not the full universe.
+
+---
+
+## 5. Blocking defects to fix before testing
+
+| # | Where | Symptom | Fix |
+|---|---|---|---|
+| 1 | `p_all` (argparse, ~L674) | `all` raises `AttributeError: 'Namespace' object has no attribute 'min_age'` after the entire fetch stage has already run | add `p_all.add_argument("--min-age", type=float, default=0.0)` or standardise on `fetch` then `dump` |
+| 2 | `load_universe` L179 | `A_SHARE_PREFIXES` contains `"BJ"` but the filter slices `str[:4]`, so Beijing names never match | compare `str[:2]` against a 2-char set, or drop `"BJ"` and document the exclusion |
+| 3 | `fetch_one` L469 | an existing `daily/<SYMBOL>.csv` short-circuits everything, so a changed `--start` or `--lag` and a corrupt quarterly cache are silently ignored | re-fetch with `--overwrite` when changing start or lag, or delete the daily CSV first |
+| 4 | `cmd_fetch` L548 | `_errors.txt` is truncated on every completed run, so the current 1 line is stale history | treat it as per-run only, or append with timestamps |
+| 5 | `cmd_dump` L593-601 | under `--dry-run` existing bins are not skipped and `written` counts non-writes | cosmetic, but do not quote the dry-run count as throughput |
+| 6 | `check_financial_data.py` L116 | hard-coded `2026-12` / `2026-12-01` for the "stops early" count | derive from `calendar[-1]` |
+| 7 | `_single_quarter` | first row of history that is not Q1 keeps YTD as single-quarter | documented limitation; assert it in a test so it stays known |
+
+---
+
+## 6. Test plan
+
+### T1 — unit tests for the conversions and the guards
+
+New file `qsc_predict/_test_factors.py`, importable without qlib and without network access (the module
+only needs numpy and pandas for these functions). Run as
+`%PY_AK% qsc_predict/_test_factors.py`, or `-m pytest qsc_predict/_test_factors.py -q` if pytest is
+installed in that env.
+
+Cases, all with exact expected values:
+
+| ID | Target | Input | Expected |
+|---|---|---|---|
+| T1.1 | `_single_quarter` | cum `[100, 220, 360, 520, 600, 750, 930, 1140]` over 8 quarters | `[100, 120, 140, 160, 80, 150, 180, 210]`; Q1 keeps the cumulative, Q4 is differenced against Q3 |
+| T1.2 | `_single_quarter` gap | same series with 2011Q2 removed before gridding | Q2 and Q3 single-quarter are NaN, Q4 recovers (annual minus Q3), and the next Q1 recovers too |
+| T1.3 | `_single_quarter` edge | history starting at Q3 | first row equals the YTD value (documented limitation, asserted so it cannot change silently) |
+| T1.4 | TTM | `rev_q = [10, 20, 30, 40, 50]` | `rev_ttm = [NaN, NaN, NaN, 100, 140]`, proving `min_periods=4` |
+| T1.5 | TTM poisoning | one NaN inside the window | exactly four consecutive NaN TTM values |
+| T1.6 | `np_growth` | `np_ttm` doubling across four quarters | `100.0`, i.e. percent scaling confirmed; prior-year TTM of 0 or below gives NaN |
+| T1.7 | PEG guards | `(pe=20, g=10)`, `(pe=-5, g=10)`, `(pe=20, g=0)`, `(pe=20, g=-3)`, `(pe=20, g=inf)` | `2.0, NaN, NaN, NaN, NaN` |
+| T1.8 | PE guard | `np_ttm = 0` vs `np_ttm < 0` | NaN vs negative PE (both intentional) |
+| T1.9 | PB guard | equity `0`, `-5`, `100` with `M_t = 300` | NaN, NaN, `3.0` |
+| T1.10 | PS guard | `rev_ttm` `0` and `-1` | NaN, NaN |
+| T1.11 | `_effective_notice` | `NOTICE_DATE` NaT; before report date; equal to it; deadline +14d, +15d, +16d; annual report | deadline; deadline; accepted; accepted; accepted; deadline; deadline one year later |
+| T1.12 | lag | `lag = 0, 1, 5` on the same row | effective dates offset by exactly 0, 1, 5 calendar days |
+| T1.13 | `_step_series` / `_pit_series` | duplicate dates, and a date before the first announcement | duplicate keeps last; step series back-fills the left edge, PIT series leaves it NaN |
+| T1.14 | bin round-trip | `write_bin` with `[1.5, NaN, -2.25]` at `start_index = 7`, then `read_bin` | start 7, values identical, NaN still NaN |
+
+Acceptance: the suite exits 0, contains at least 25 assertions, and runs in under two seconds with no
+network. Any failure is a specification change, not a test to relax.
+
+### T2 — skip-list integrity
+
+220 skips all carry the same `JSONDecodeError`, which is also what a transient Sina failure looks like.
+Probe ten of them into a scratch tree:
+
+```
+%PY_AK% qsc_predict/AkShareObtainFinacialData.py fetch --out data/_skip_probe --overwrite ^
+    --symbols SH600087 SH600068 SH600005 SH600069 SH600074 SH600086 SH600077 SH600090 SH600083 SH600070
+```
+
+Acceptance: all ten still fail, confirming they are genuinely de-indexed. If any one succeeds, delete
+`data/financial/_skips.txt` and re-fetch the whole list with `--overwrite`, then re-run T7 — a skip list
+contaminated by transient errors silently shrinks coverage.
+
+### T3 — per-field, per-year coverage
+
+Extend section 4 of the inspector to evaluate floors instead of only printing percentages. Coverage for a
+year is measured on each instrument's last available trading day in that year.
+
+| Field | Floor for 2011-2025 |
+|---|---|
+| `circ_mv` | 99.5% |
+| `pe_ttm` | 97% |
+| `pb` | 95% |
+| `ps_ttm` | 95% |
+| `main_margin_q` | 90% |
+| `peg` | 25% |
+
+Acceptance: every row is at or above the floor and the instrument count per year never falls below 50% of
+the previous year's count (a collapse indicates a fetch gap, not a market fact). The 2026 row is partial
+and only needs to be above the floors minus 2 percentage points.
+
+### T4 — plausibility bands
+
+From section 2 of the inspector, on the full panel:
+
+| Check | Band |
+|---|---|
+| `pe_ttm` median | 8 to 40 |
+| `pe_ttm` p99 | at most 3,000 |
+| rows with `pe_ttm > 5000` | at most 0.5% of rows |
+| share of negative `pe_ttm` | 5% to 30% |
+| `pb` median / p99 | 0.8 to 6 / at most 100 |
+| `pb < 0` | exactly 0 |
+| `ps_ttm` median | 0.5 to 8 |
+| `circ_mv` median | 3e9 to 3e10 CNY |
+| `circ_mv <= 0` or `> 5e12` | exactly 0 |
+| `main_margin_q` median | 8 to 35 |
+| rows with `abs(main_margin_q) > 200` | at most 1% |
+| `peg` median | 0.3 to 5 |
+| rows with `peg > 100` | at most 2% of non-null PEG rows |
+
+### T5 — spot checks against known values
+
+Independent truth first. 贵州茅台 `SH600519` on 2011-01-04: unadjusted close 185.50, total and float shares
+both 943,800,000 (the cninfo row dated 2010-12-31), PE(TTM) about 37, PB about 10, PS about 15.7,
+market cap about 175.1bn, main operating margin about 70%. Expected tolerance against public data: 2%
+relative for the ratios, 1% for `circ_mv`, 2 percentage points for the margin.
+
+Measured values from this pipeline (use as exact regression anchors, relative tolerance 1e-6):
+
+| Symbol | Date | pe_ttm | pb | ps_ttm | peg | circ_mv | main_margin_q |
+|---|---|---|---|---|---|---|---|
+| SH600519 | 2011-01-04 | 37.252604 | 9.991859 | 15.645133 | 6.413439 | 1.750749e11 | 70.696084 |
+| SZ000002 | 2011-01-04 | 17.14 | 2.40 | 2.32 | — | 9.659e10 | 29.04 |
+| SZ000002 | 2026-12-04 | -0.405 | 0.368 | — | — | — | -7.39 |
+| SH601318 | 2011-01-04 | 29.16 | 3.92 | — | — | — | NaN |
+| SH601318 | 2026-12-04 | 10.13 | 0.956 | — | — | — | NaN |
+
+Additional structural assertion: `SH601318.main_margin_q` is NaN on every date, because insurers have no
+`OPERATE_COST` line. A non-NaN value there means the margin formula is picking up the wrong column.
+
+### T6 — read-back through qlib expressions
+
+```
+%PY_QLIB% qsc_predict/_verify_bins.py "%QLIBDIR%" SH600519 SZ000002 SH601318
+```
+
+Expressions that must resolve without exception: `$pe_ttm`, `$peg`, `$pb`, `$circ_mv`, `$ps_ttm`,
+`$main_margin_q`, `Ref($pe_ttm, 1)`, `Mean($pe_ttm, 20)`, `Mean($pe_ttm, 250)`, `$pe_ttm / Mean($pe_ttm, 250)`,
+`Rank($pb, 5)`, `$circ_mv / 1e8`.
+
+Acceptance: `Ref($pe_ttm, 1)` equals the previous trading day's CSV value; `Mean($pe_ttm, 20)` equals the
+pandas `rolling(20).mean()` of the same CSV column within 1e-5 relative, including NaN runs (NaN in, NaN
+out, no silent zero-fill); `Rank($pb, 5)` lies in 0 to 1; `SH600519` on 2026-12-04 gives
+`Mean($pe_ttm, 20)` about 22.19 and `$circ_mv / 1e8` about 18,913.7 (亿元).
+
+### T7 — CSV to bin reconciliation
+
+```
+%PY_AK% qsc_predict/check_financial_data.py --sample 50
+```
+
+Acceptance: per-field bin counts equal the number of daily CSVs that carry at least one non-null value for
+that field (the baseline was 404/402/404/404/404/397 over 404 instruments, the shortfalls being PEG and
+the insurer margins); reconciliation reports zero mismatches and zero absent bins on the sampled
+instruments; tolerance is 1e-6 relative with a 1e-6 absolute floor, which is the right order of magnitude
+for float32 storage of a value near 1e11. Then check the window independently on three instruments: bin
+length equals `calendar_index(last_valid) - calendar_index(first_valid) + 1` and `start_index` equals
+`calendar_index(first_valid)`.
+
+### T8 — dump idempotency and atomicity
+
+Run `dump` twice: the second run must report zero written and every existing bin skipped. Run once with
+`--dry-run` and confirm no file mtime changes. Interrupt a dump and confirm no file named `*.day.bin.tmp`
+is picked up by a subsequent read (the glob only matches `*.day.bin`), then re-run to completion.
+
+---
+
+## 7. Ordered task checklist
+
+1. Fix defect 1 (`all` missing `--min-age`) or decide to use only the two-step flow.
+2. Fix defect 2 (BJ prefix) or record the exclusion as intentional.
+3. Resume the fetch to completion: `%PY_AK% qsc_predict/AkShareObtainFinacialData.py fetch --workers 10`, restarted after any interruption.
+4. Run T2 on ten skipped symbols; purge and re-fetch the skip list if any probe succeeds.
+5. Confirm `status` shows the expected counts and read the last run line for the ok/error/skip split.
+6. Re-dump all six fields: `%PY_AK% qsc_predict/AkShareObtainFinacialData.py dump` (add `--min-age 180` only if a fetch is running concurrently).
+7. Run T7 and confirm bin counts and zero mismatches.
+8. Run T3 and record the per-year table; investigate any year under its floor before continuing.
+9. Run T4 and record the bands; re-tune the bands only with a written reason.
+10. Run T5 on all five anchors and the insurer structural assertion.
+11. Write `qsc_predict/_test_factors.py` and make T1 pass.
+12. Run T6 in the qlib environment and confirm every expression resolves.
+13. Run T8 and confirm idempotency and dry-run behaviour.
+14. Replace the hard-coded date in `check_financial_data.py` section 3 and add pass/fail evaluation to
+    section 4 (defects 6 and the T3 extension).
+15. Add a stale-bin guard: compare the mtime of `calendars/day.txt` with `features/<any>/pe_ttm.day.bin`;
+    if the calendar is newer, the dataset was rebuilt and `dump` must run again.
+16. Fill the verification log in this file with dated results (one row per test ID, pass/fail, the number
+    observed).
+17. Commit the code, the tests and this plan together so the numbers and the code travel with each other.
+
+## 8. Definition of done
+
+The factor set is done when all of the following hold, checked in this order on the same dataset:
+
+1. Every one of the 5,497 eligible symbols either has `daily/<SYMBOL>.csv` with all six columns, or is
+   listed in `_skips.txt` with a reason that T2 confirmed is permanent; unfetched symbols: zero.
+2. Bins exist for at least 95% of instruments for `pe_ttm`, `pb`, `circ_mv` and `ps_ttm`, and at least 90%
+   for `peg` and `main_margin_q` (insurance and broker names legitimately have no operating cost line).
+3. T1 passes with at least 25 assertions and no network access.
+4. T3 passes for every year 2011-2026 against the stated floors.
+5. T4 passes on the full panel, with the observed values written into this file.
+6. T5 reproduces all five anchors within tolerance, including the all-NaN insurer margin.
+7. T6 resolves all twelve expressions in the qlib environment with the stated agreement against the CSVs.
+8. T7 reports zero mismatches and zero absent bins at `--sample 50`.
+9. `check_financial_data.py` runs clean on the final dataset and its output is pasted or summarised in the
+   verification log.
+10. The verification log has a dated row for every test ID, and no row is marked pass from an earlier
+    dataset than the one currently in `cn_data`.
+
+## 9. Verification log
+
+One row per run, newest last. Never overwrite an older row; a pass only counts for the dataset it was run
+against.
+
+| Date | Test | Dataset date | Result | Observed |
+|---|---|---|---|---|
+| 2026-12-09 | T0 baseline | 2026-12-08 | recorded | 3,719 daily CSVs, 220 skips, 0 factor bins |
+
+## 10. References
+
+1. [AkShareObtainFinacialData.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/AkShareObtainFinacialData.py)
+2. [check_financial_data.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/check_financial_data.py)
+3. [qlib bin dump utility](file:///f:/treaWorkSpace/Qlib/scripts/dump_bin.py)
+4. [Qlib documentation: data layer and .bin format](https://qlib.readthedocs.io/en/latest/component/data.html)
+5. [AkShare documentation](https://akshare.akfamily.xyz/data/stock/stock.html)
