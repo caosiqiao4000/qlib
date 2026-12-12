@@ -27,7 +27,7 @@ import pandas as pd
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO_ROOT / "data" / "financial"
 DEFAULT_QLIB_DIR = Path("~/.qlib/qlib_data/cn_data").expanduser()
-FIELDS = ["pe_ttm", "peg", "pb", "circ_mv", "ps_ttm", "main_margin_q"]
+FIELDS = ["pe_ttm", "pb", "circ_mv", "ps_ttm", "main_margin_q"]
 STAGES = ["shares", "quarterly", "daily"]
 
 
@@ -201,7 +201,6 @@ def section_flags(panel: pd.DataFrame) -> None:
         ("circ_mv <= 0", panel.get("circ_mv", pd.Series(dtype=float)) <= 0),
         ("circ_mv > 5e12", panel.get("circ_mv", pd.Series(dtype=float)) > 5e12),
         ("main_margin_q outside [-200, 200]", panel.get("main_margin_q", pd.Series(dtype=float)).abs() > 200),
-        ("peg > 100", panel.get("peg", pd.Series(dtype=float)) > 100),
     ]
     any_flag = False
     for label, mask in checks:

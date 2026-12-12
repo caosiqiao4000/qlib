@@ -7,8 +7,8 @@ arbitrary per-instrument factor CSV directory: the closest, `scripts/check_data_
 CSV folder but hard-requires OHLCV columns plus a `factor` column and crashes when no `qlib_dir` is
 supplied. A purpose-built inspector, `qsc_predict/check_financial_data.py`, has therefore been
 added and it reports the panel as follows: 404 instruments, 1,517,331 daily rows spanning 2011-01-04
-to 2026-12-04, full coverage on `pe_ttm`, `circ_mv`, `pb` and `ps_ttm`, 98.24 percent on
-`main_margin_q`, and 45.25 percent on `peg`, with zero duplicate rows, zero off-calendar dates and
+to 2026-12-04, full coverage on `pe_ttm`, `circ_mv`, `pb` and `ps_ttm`, and 98.24 percent on
+`main_margin_q`, with zero duplicate rows, zero off-calendar dates and
 zero CSV-versus-binary mismatches across 177 reconciled binaries. Two findings matter operationally:
 the dataset under `cn_data` was rebuilt on 8 December with a price-only dump that deleted the factor
 binaries (they have been restored, 2,415 of them), and the backfill itself had stopped at 404 of
@@ -51,7 +51,6 @@ contains 6,525 trading days from 2000-01-04 through 2026-12-07. There are no dup
 | Field | Non-null | Min | Median | p99 | Max | Share ≤ 0 |
 |---|---|---|---|---|---|---|
 | `pe_ttm` | 100.00% | -5.94e5 | 23.14 | 910.7 | 6.61e5 | 17.53% |
-| `peg` | 45.25% | 1.35e-5 | 0.737 | 67.37 | 3.34e4 | 0.00% |
 | `pb` | 99.32% | 0.191 | 2.19 | 29.78 | 1.36e4 | 0.00% |
 | `circ_mv` | 100.00% | 3.91e8 | 6.89e9 | 2.93e11 | 3.27e12 | 0.00% |
 | `ps_ttm` | 99.97% | 0.0192 | 1.98 | 31.97 | 669.2 | 0.00% |
@@ -62,7 +61,7 @@ point-in-time construction: every year end from 2011 to 2026 shows 100 percent c
 `pe_ttm`, `circ_mv` and `ps_ttm`, and 98.3 percent on `main_margin_q`, against an instrument count
 that grows from 401 to 404 as new listings enter the cache.
 
-On the binary side, 404 `pe_ttm`, 402 `peg`, 404 `pb`, 404 `circ_mv`, 404 `ps_ttm` and 397
+On the binary side, 404 `pe_ttm`, 404 `pb`, 404 `circ_mv`, 404 `ps_ttm` and 397
 `main_margin_q` files are present, and reconciling 177 of them against their source CSVs across 30
 sampled instruments produced zero value mismatches. The nine missing `main_margin_q` binaries are
 the financials that have no operating cost line, so their margin is genuinely undefined rather than
@@ -71,14 +70,13 @@ lost.
 ## Findings That Need Attention
 
 The manifest of suspicious rows is short but worth reading carefully, because each item is a
-mathematical consequence of the definition rather than a bug. `pe_ttm > 5000` occurs on 2,015 rows
-and `peg > 100` on 4,954 rows, both arising when trailing profit or its growth rate approaches
+mathematical consequence of the definition rather than a bug. `pe_ttm > 5000` occurs on 2,015 rows,
+arising when trailing profit approaches
 zero; `main_margin_q` falls outside plus or minus 200 percent on 577 rows, which happens when
 revenue for a single quarter is tiny. None of these are corrupt, but any factor built on them
 should be winsorised or rank-transformed first, or a handful of near-zero-denominator observations
 will dominate the cross-section. The negative `pe_ttm` share of 17.53 percent is also expected,
-since loss-making companies carry negative earnings by construction; that is why `peg` is defined
-only where profit grows and PE is positive.
+since loss-making companies carry negative earnings by construction.
 
 A more serious discovery is environmental rather than statistical: `cn_data` was rebuilt on 8
 December at 12:37, and the rebuilt dataset contains only the ten price fields, so the 1,014 factor
@@ -102,7 +100,7 @@ cache state, field distributions, date and calendar alignment, cross-sectional c
 binary reconciliation and a suspicious-row manifest. For the question of what the data contains,
 the answer is a clean 2011-2026 daily panel over 404 instruments with complete valuation coverage,
 full calendar alignment, no duplicates and no CSV-to-bin drift, whose only anomalies are the
-expected denominator effects of near-zero earnings, revenue and growth, and whose factor binaries
+expected denominator effects of near-zero earnings and revenue, and whose factor binaries
 had to be re-dumped after the underlying price dataset was rebuilt.
 
 ## References

@@ -16,7 +16,7 @@ the originally referenced akshare endpoint no longer exists, so source selection
 | `ak.stock_balance_sheet_by_report_em` | Works, has `TOTAL_PARENT_EQUITY` + NOTICE_DATE. |
 | `ak.stock_financial_analysis_indicator` | Works, 2011→, has `主营业务利润率(%)` but only cumulative-YTD ratios and no announcement date. |
 
-=> No vendor gives 15y daily PE/PB/PS/PEG. Ratios must be **derived** from
+=> No vendor gives 15y daily PE/PB/PS. Ratios must be **derived** from
    PIT fundamentals + share capital + unadjusted close.
 
 ## Verified qlib facts
@@ -43,5 +43,5 @@ the originally referenced akshare endpoint no longer exists, so source selection
 
 ## WeChat / web cross-check
 Web subagents verified akshare docs + qlib storage source. WeChat article search was used as a
-secondary check on Chinese-market conventions for 主营业务利润率 / PEG definitions
-(PEG = PE ÷ 净利润增速%, 主营利润率 = 主营业务利润/主营业务收入).
+secondary check on the Chinese-market convention for the 主营业务利润率 definition
+(主营利润率 = 主营业务利润/主营业务收入).

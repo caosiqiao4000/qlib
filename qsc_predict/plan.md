@@ -1,6 +1,6 @@
 # Plan: A-share daily valuation factors as qlib bins, and the tests that prove them right
 
-Scope: the six custom factors produced by `qsc_predict/AkShareObtainFinacialData.py` and inspected by
+Scope: the five custom factors produced by `qsc_predict/AkShareObtainFinacialData.py` and inspected by
 `qsc_predict/check_financial_data.py`. Work top to bottom: sections 1-3 define the contract, section 4
 records where the pipeline actually stands, section 5 lists defects that block testing, section 6 is the
 test plan with acceptance criteria, and sections 7-8 are the checklist and the definition of done.
@@ -45,19 +45,17 @@ anywhere but with the script path, e.g.:
 
 Let `close_t` be the unadjusted close, `S_t` the total share capital, `F_t` the float share capital,
 `M_t = close_t * S_t` the total market cap, `NP^ttm` the trailing-four-quarter net profit attributable to
-the parent, `EQ` the parent equity, `REV^ttm` the trailing-four-quarter total operating revenue, `g` the
-year-on-year growth of `NP^ttm` **expressed as a percent number** (30% is 30, not 0.30).
+the parent, `EQ` the parent equity, and `REV^ttm` the trailing-four-quarter total operating revenue.
 
 | qlib field | Chinese | Formula | Unit | Direction |
 |---|---|---|---|---|
 | `pe_ttm` | 市盈率 (TTM) | `M_t / NP^ttm` | 倍 (x) | lower is cheaper |
-| `peg` | PEG | `pe_ttm / g`, only when `pe_ttm > 0` and `g > 0` | dimensionless | lower is cheaper per unit of growth |
 | `pb` | 市净率 | `M_t / EQ` | 倍 (x) | lower is cheaper |
 | `circ_mv` | 流通市值 | `close_t * F_t` | CNY (元) | not a value signal; a size/liquidity proxy, smaller = small-cap tilt |
 | `ps_ttm` | 市销率 (TTM) | `M_t / REV^ttm` | 倍 (x) | lower is cheaper |
 | `main_margin_q` | 季度主营利润率 | `100 * (REV_q - COST_q - TAX_q) / REV_q` | percent (70.70 means 70.70%) | higher is better |
 
-qlib expression names are the field names unchanged (`$pe_ttm`, `$peg`, `$pb`, `$circ_mv`, `$ps_ttm`,
+qlib expression names are the field names unchanged (`$pe_ttm`, `$pb`, `$circ_mv`, `$ps_ttm`,
 `$main_margin_q`). No registration step is needed; qlib resolves an unknown `$field` by reading
 `features/<instrument>/<field>.day.bin`.
 
@@ -65,7 +63,6 @@ Bin path, lowercased on both components:
 
 ```
 <qlib_dir>/features/sh600519/pe_ttm.day.bin
-<qlib_dir>/features/sh600519/peg.day.bin
 <qlib_dir>/features/sh600519/pb.day.bin
 <qlib_dir>/features/sh600519/circ_mv.day.bin
 <qlib_dir>/features/sh600519/ps_ttm.day.bin
@@ -88,20 +85,7 @@ baseline), which is deliberate: PE is signed information, and consumers filter w
 Edge cases: `np_ttm` missing (no statement data, pre-listing) gives NaN; a balance-sheet-only failure does
 not affect PE.
 
-### 2.2 peg — PEG
-
-Raw inputs: `pe_ttm` above and `g = (NP^ttm_t / NP^ttm_{t-4q} - 1) * 100`, guarded by
-`np_ttm.shift(4) > 0`.
-
-Implementation: `peg = pe_ttm / growth.where(growth > 0)`, then `peg.where(pe_ttm > 0)`.
-
-Two guards, both required: growth must be strictly positive and PE must be strictly positive. This is why
-baseline coverage is only 45.25% — it is a structural property, not a data gap. The result is always in
-`(0, +inf)`; there is no clipping, so a 3% grower with PE 60 yields PEG 20 and the flags section counts
-PEG above 100 separately. Edge cases: `g` NaN, `g <= 0`, `pe_ttm <= 0` all give NaN. PEG must never be
-read as "missing data"; it means "not defined for this firm".
-
-### 2.3 pb — 市净率
+### 2.2 pb — 市净率
 
 Raw inputs: `M_t` and `EQ` (`TOTAL_PARENT_EQUITY` from the Eastmoney balance sheet, PIT-aligned, not TTM).
 
@@ -111,7 +95,7 @@ Edge cases: if the balance sheet fetch returns nothing, `fetch_quarterly` still 
 `equity` column, so `pb` is entirely NaN for that instrument while PE/PS/margin survive; the field-level
 coverage table is the way to spot this. Financial issuers have equity, so they are covered.
 
-### 2.4 circ_mv — 流通市值
+### 2.3 circ_mv — 流通市值
 
 Raw inputs: unadjusted close `close_t = $close / $factor` (this is why no price download is needed) and
 float share capital `F_t` from cninfo `已流通股份` (unit 万股, multiplied by 1e4).
@@ -128,7 +112,7 @@ last valid value, falling back to `total_shares` when the float column is empty;
 `total_shares = float_shares`, so for those names `circ_mv` stays exact while PE/PB/PS are computed on a
 float-capital basis and are understated. Unit is CNY; divide by `1e8` in expressions to read 亿元.
 
-### 2.5 ps_ttm — 市销率 (TTM)
+### 2.4 ps_ttm — 市销率 (TTM)
 
 Raw inputs: `M_t` and `REV^ttm`, where revenue is `TOTAL_OPERATE_INCOME` with a per-cell fallback to
 `OPERATE_INCOME`.
@@ -137,7 +121,7 @@ Implementation: `ps_ttm = total_mv / rev_ttm.where(rev_ttm > 0)`. Zero and negat
 Financial issuers do report total operating income, so PS exists for banks and insurers, but the number is
 not comparable across sectors — do not rank PS without a sector neutralisation.
 
-### 2.6 main_margin_q — 季度主营利润率
+### 2.5 main_margin_q — 季度主营利润率
 
 Raw inputs: single-quarter `REV_q`, `COST_q` (`OPERATE_COST`), `TAX_q` (`OPERATE_TAX_ADD`, `fillna(0)`).
 
@@ -199,13 +183,13 @@ therefore deletes every factor bin. This has already happened twice (2026-12-08 
 | fetch: errors file | 1 stale line (`SH600005 KeyError '公告日期'`, written before the skip patch) |
 | fetch: progress | 3,952 of 5,497 processed (71.9%), about 1,545 symbols remaining |
 | fetch: process | not running; the last run stopped at 3,500/5,053 on the 10:16 log line |
-| dump: factor bins | **0** for all six fields; the 2026-12-09 10:10 rebuild wiped the 2,415 written on 2026-12-07 |
+| dump: factor bins | **0** for all five fields; the 2026-12-09 10:10 rebuild wiped the 2,415 written on 2026-12-07 |
 
 Baseline quality from the 404-instrument snapshot (re-measure after the fetch completes): 1,517,331 rows,
 2011-01-04 to 2026-12-04, 1,343 / 3,800 / 3,865 rows per instrument (min/median/max); coverage `pe_ttm`
-100.00%, `peg` 45.25%, `pb` 99.32%, `circ_mv` 100.00%, `ps_ttm` 99.97%, `main_margin_q` 98.24%;
-`pe_ttm` median 23.14 with 17.53% negative; 2,015 rows above PE 5,000; 4,954 rows with PEG above 100;
-577 rows with `|main_margin_q| > 200`; zero `pb < 0`; zero `circ_mv <= 0`; 177 bins reconciled across 30
+100.00%, `pb` 99.32%, `circ_mv` 100.00%, `ps_ttm` 99.97%, `main_margin_q` 98.24%;
+`pe_ttm` median 23.14 with 17.53% negative; 2,015 rows above PE 5,000; 577 rows with
+`|main_margin_q| > 200`; zero `pb < 0`; zero `circ_mv <= 0`; 177 bins reconciled across 30
 sampled instruments with zero mismatches and 3 absent.
 
 What is still missing before the factor set counts as done:
@@ -252,15 +236,13 @@ Cases, all with exact expected values:
 | T1.3 | `_single_quarter` edge | history starting at Q3 | first row equals the YTD value (documented limitation, asserted so it cannot change silently) |
 | T1.4 | TTM | `rev_q = [10, 20, 30, 40, 50]` | `rev_ttm = [NaN, NaN, NaN, 100, 140]`, proving `min_periods=4` |
 | T1.5 | TTM poisoning | one NaN inside the window | exactly four consecutive NaN TTM values |
-| T1.6 | `np_growth` | `np_ttm` doubling across four quarters | `100.0`, i.e. percent scaling confirmed; prior-year TTM of 0 or below gives NaN |
-| T1.7 | PEG guards | `(pe=20, g=10)`, `(pe=-5, g=10)`, `(pe=20, g=0)`, `(pe=20, g=-3)`, `(pe=20, g=inf)` | `2.0, NaN, NaN, NaN, NaN` |
-| T1.8 | PE guard | `np_ttm = 0` vs `np_ttm < 0` | NaN vs negative PE (both intentional) |
-| T1.9 | PB guard | equity `0`, `-5`, `100` with `M_t = 300` | NaN, NaN, `3.0` |
-| T1.10 | PS guard | `rev_ttm` `0` and `-1` | NaN, NaN |
-| T1.11 | `_effective_notice` | `NOTICE_DATE` NaT; before report date; equal to it; deadline +14d, +15d, +16d; annual report | deadline; deadline; accepted; accepted; accepted; deadline; deadline one year later |
-| T1.12 | lag | `lag = 0, 1, 5` on the same row | effective dates offset by exactly 0, 1, 5 calendar days |
-| T1.13 | `_step_series` / `_pit_series` | duplicate dates, and a date before the first announcement | duplicate keeps last; step series back-fills the left edge, PIT series leaves it NaN |
-| T1.14 | bin round-trip | `write_bin` with `[1.5, NaN, -2.25]` at `start_index = 7`, then `read_bin` | start 7, values identical, NaN still NaN |
+| T1.6 | PE guard | `np_ttm = 0` vs `np_ttm < 0` | NaN vs negative PE (both intentional) |
+| T1.7 | PB guard | equity `0`, `-5`, `100` with `M_t = 300` | NaN, NaN, `3.0` |
+| T1.8 | PS guard | `rev_ttm` `0` and `-1` | NaN, NaN |
+| T1.9 | `_effective_notice` | `NOTICE_DATE` NaT; before report date; equal to it; deadline +14d, +15d, +16d; annual report | deadline; deadline; accepted; accepted; accepted; deadline; deadline one year later |
+| T1.10 | lag | `lag = 0, 1, 5` on the same row | effective dates offset by exactly 0, 1, 5 calendar days |
+| T1.11 | `_step_series` / `_pit_series` | duplicate dates, and a date before the first announcement | duplicate keeps last; step series back-fills the left edge, PIT series leaves it NaN |
+| T1.12 | bin round-trip | `write_bin` with `[1.5, NaN, -2.25]` at `start_index = 7`, then `read_bin` | start 7, values identical, NaN still NaN |
 
 Acceptance: the suite exits 0, contains at least 25 assertions, and runs in under two seconds with no
 network. Any failure is a specification change, not a test to relax.
@@ -291,7 +273,6 @@ year is measured on each instrument's last available trading day in that year.
 | `pb` | 95% |
 | `ps_ttm` | 95% |
 | `main_margin_q` | 90% |
-| `peg` | 25% |
 
 Acceptance: every row is at or above the floor and the instrument count per year never falls below 50% of
 the previous year's count (a collapse indicates a fetch gap, not a market fact). The 2026 row is partial
@@ -314,8 +295,6 @@ From section 2 of the inspector, on the full panel:
 | `circ_mv <= 0` or `> 5e12` | exactly 0 |
 | `main_margin_q` median | 8 to 35 |
 | rows with `abs(main_margin_q) > 200` | at most 1% |
-| `peg` median | 0.3 to 5 |
-| rows with `peg > 100` | at most 2% of non-null PEG rows |
 
 ### T5 — spot checks against known values
 
@@ -326,13 +305,13 @@ relative for the ratios, 1% for `circ_mv`, 2 percentage points for the margin.
 
 Measured values from this pipeline (use as exact regression anchors, relative tolerance 1e-6):
 
-| Symbol | Date | pe_ttm | pb | ps_ttm | peg | circ_mv | main_margin_q |
-|---|---|---|---|---|---|---|---|
-| SH600519 | 2011-01-04 | 37.252604 | 9.991859 | 15.645133 | 6.413439 | 1.750749e11 | 70.696084 |
-| SZ000002 | 2011-01-04 | 17.14 | 2.40 | 2.32 | — | 9.659e10 | 29.04 |
-| SZ000002 | 2026-12-04 | -0.405 | 0.368 | — | — | — | -7.39 |
-| SH601318 | 2011-01-04 | 29.16 | 3.92 | — | — | — | NaN |
-| SH601318 | 2026-12-04 | 10.13 | 0.956 | — | — | — | NaN |
+| Symbol | Date | pe_ttm | pb | ps_ttm | circ_mv | main_margin_q |
+|---|---|---|---|---|---|---|
+| SH600519 | 2011-01-04 | 37.252604 | 9.991859 | 15.645133 | 1.750749e11 | 70.696084 |
+| SZ000002 | 2011-01-04 | 17.14 | 2.40 | 2.32 | 9.659e10 | 29.04 |
+| SZ000002 | 2026-12-04 | -0.405 | 0.368 | — | — | -7.39 |
+| SH601318 | 2011-01-04 | 29.16 | 3.92 | — | — | NaN |
+| SH601318 | 2026-12-04 | 10.13 | 0.956 | — | — | NaN |
 
 Additional structural assertion: `SH601318.main_margin_q` is NaN on every date, because insurers have no
 `OPERATE_COST` line. A non-NaN value there means the margin formula is picking up the wrong column.
@@ -343,7 +322,7 @@ Additional structural assertion: `SH601318.main_margin_q` is NaN on every date, 
 %PY_QLIB% qsc_predict/_verify_bins.py "%QLIBDIR%" SH600519 SZ000002 SH601318
 ```
 
-Expressions that must resolve without exception: `$pe_ttm`, `$peg`, `$pb`, `$circ_mv`, `$ps_ttm`,
+Expressions that must resolve without exception: `$pe_ttm`, `$pb`, `$circ_mv`, `$ps_ttm`,
 `$main_margin_q`, `Ref($pe_ttm, 1)`, `Mean($pe_ttm, 20)`, `Mean($pe_ttm, 250)`, `$pe_ttm / Mean($pe_ttm, 250)`,
 `Rank($pb, 5)`, `$circ_mv / 1e8`.
 
@@ -359,7 +338,7 @@ out, no silent zero-fill); `Rank($pb, 5)` lies in 0 to 1; `SH600519` on 2026-12-
 ```
 
 Acceptance: per-field bin counts equal the number of daily CSVs that carry at least one non-null value for
-that field (the baseline was 404/402/404/404/404/397 over 404 instruments, the shortfalls being PEG and
+that field (the baseline was 404/404/404/404/397 over 404 instruments, the shortfall being
 the insurer margins); reconciliation reports zero mismatches and zero absent bins on the sampled
 instruments; tolerance is 1e-6 relative with a 1e-6 absolute floor, which is the right order of magnitude
 for float32 storage of a value near 1e11. Then check the window independently on three instruments: bin
@@ -381,7 +360,7 @@ is picked up by a subsequent read (the glob only matches `*.day.bin`), then re-r
 3. Resume the fetch to completion: `%PY_AK% qsc_predict/AkShareObtainFinacialData.py fetch --workers 10`, restarted after any interruption.
 4. Run T2 on ten skipped symbols; purge and re-fetch the skip list if any probe succeeds.
 5. Confirm `status` shows the expected counts and read the last run line for the ok/error/skip split.
-6. Re-dump all six fields: `%PY_AK% qsc_predict/AkShareObtainFinacialData.py dump` (add `--min-age 180` only if a fetch is running concurrently).
+6. Re-dump all five fields: `%PY_AK% qsc_predict/AkShareObtainFinacialData.py dump` (add `--min-age 180` only if a fetch is running concurrently).
 7. Run T7 and confirm bin counts and zero mismatches.
 8. Run T3 and record the per-year table; investigate any year under its floor before continuing.
 9. Run T4 and record the bands; re-tune the bands only with a written reason.
@@ -401,10 +380,10 @@ is picked up by a subsequent read (the glob only matches `*.day.bin`), then re-r
 
 The factor set is done when all of the following hold, checked in this order on the same dataset:
 
-1. Every one of the 5,497 eligible symbols either has `daily/<SYMBOL>.csv` with all six columns, or is
+1. Every one of the 5,497 eligible symbols either has `daily/<SYMBOL>.csv` with all five columns, or is
    listed in `_skips.txt` with a reason that T2 confirmed is permanent; unfetched symbols: zero.
 2. Bins exist for at least 95% of instruments for `pe_ttm`, `pb`, `circ_mv` and `ps_ttm`, and at least 90%
-   for `peg` and `main_margin_q` (insurance and broker names legitimately have no operating cost line).
+   for `main_margin_q` (insurance and broker names legitimately have no operating cost line).
 3. T1 passes with at least 25 assertions and no network access.
 4. T3 passes for every year 2011-2026 against the stated floors.
 5. T4 passes on the full panel, with the observed values written into this file.

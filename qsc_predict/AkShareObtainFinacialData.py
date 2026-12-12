@@ -9,7 +9,6 @@ qlib dataset so they can be combined with ``$close`` / ``$volume`` in expression
 field            definition
 ===============  =====================================================
 pe_ttm           PE(TTM)     = 总市值 / 归母净利润(TTM)
-peg              PEG         = PE(TTM) / 归母净利润(TTM)同比增速(%)
 pb               市净率      = 总市值 / 归母净资产(最新一期)
 circ_mv          流通市值    = 未复权收盘价 * 流通股本            (元)
 ps_ttm           市销率(TTM) = 总市值 / 营业总收入(TTM)
@@ -83,7 +82,6 @@ DEFAULT_START = "2011-01-01"  # ~15 years
 # qlib field names (must stay python identifiers so that `$pe_ttm` parses)
 FIELDS: Dict[str, str] = {
     "pe_ttm": "PE(TTM)",
-    "peg": "PEG",
     "pb": "市净率",
     "circ_mv": "流通市值(元)",
     "ps_ttm": "市销率(TTM)",
@@ -357,7 +355,6 @@ def fetch_quarterly(symbol: str, lag: int = 1) -> pd.DataFrame:
 
     rev_ttm = rev_q.rolling(4, min_periods=4).sum()
     np_ttm = np_q.rolling(4, min_periods=4).sum()
-    growth = (np_ttm / np_ttm.shift(4).where(np_ttm.shift(4) > 0) - 1.0) * 100.0
 
     notice = df["NOTICE_DATE"]
     effective = _effective_notice(df.index, notice, lag)
@@ -368,7 +365,6 @@ def fetch_quarterly(symbol: str, lag: int = 1) -> pd.DataFrame:
             "report_date": df.index,
             "rev_ttm": rev_ttm,
             "np_ttm": np_ttm,
-            "np_growth": growth,
             "equity": df["equity"],
             "main_margin_q": margin_q,
         }
@@ -385,7 +381,7 @@ def _step_series(df: pd.DataFrame, col: str, index: pd.DatetimeIndex) -> pd.Seri
     return s.reindex(index)
 
 
-QUARTERLY_COLUMNS = ["effective", "report_date", "rev_ttm", "np_ttm", "np_growth", "equity", "main_margin_q"]
+QUARTERLY_COLUMNS = ["effective", "report_date", "rev_ttm", "np_ttm", "equity", "main_margin_q"]
 
 
 def _pit_series(df: pd.DataFrame, col: str, index: pd.DatetimeIndex) -> pd.Series:
@@ -422,7 +418,6 @@ def build_daily(
 
     np_ttm = _pit_series(quarterly, "np_ttm", idx)
     rev_ttm = _pit_series(quarterly, "rev_ttm", idx)
-    growth = _pit_series(quarterly, "np_growth", idx)
     equity = _pit_series(quarterly, "equity", idx)
     margin = _pit_series(quarterly, "main_margin_q", idx)
 
@@ -432,8 +427,6 @@ def build_daily(
     out["pe_ttm"] = total_mv / np_ttm.where(np_ttm != 0)
     out["pb"] = total_mv / equity.where(equity > 0)
     out["ps_ttm"] = total_mv / rev_ttm.where(rev_ttm > 0)
-    peg = out["pe_ttm"] / growth.where(growth > 0)
-    out["peg"] = peg.where(out["pe_ttm"] > 0)
     out["main_margin_q"] = margin
 
     out = out.replace([np.inf, -np.inf], np.nan)

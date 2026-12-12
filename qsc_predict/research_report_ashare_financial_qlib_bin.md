@@ -3,12 +3,12 @@
 ## Executive Summary
 
 No free Chinese market data source serves daily valuation ratios for A-shares over fifteen
-years, so the six requested fields are derived instead of scraped: unadjusted prices come out of
+years, so the five requested fields are derived instead of scraped: unadjusted prices come out of
 the existing qlib dataset itself (`raw_close = $close / $factor`), share capital comes from
 cninfo, and fundamentals come from Eastmoney's profit and balance sheets aligned on announcement
 date. The pipeline in `qsc_predict/AkShareObtainFinacialData.py` writes the result as ordinary
 `features/<instrument>/<field>.day.bin` files directly into the existing dataset, which means
-`$pe_ttm`, `$peg`, `$pb`, `$circ_mv`, `$ps_ttm` and `$main_margin_q` become first-class citizens
+`$pe_ttm`, `$pb`, `$circ_mv`, `$ps_ttm` and `$main_margin_q` become first-class citizens
 of the qlib expression engine alongside `$close` and `$volume`, with no registration step. Three
 seemingly obvious shortcuts had to be abandoned after live testing (a removed Eastmoney endpoint,
 a legulegu endpoint behind an anti-bot wall, and a Baidu series that silently downsamples to
@@ -22,7 +22,7 @@ validity check.
 The starting point was a 108-line script that pulled five daily valuation columns from
 `akshare.stock_value_em`. That endpoint no longer exists in akshare 1.15.31, and even when it did
 it only reached back to 2018, which is not the fifteen years the task requires. Replacing it meant
-answering a harder question: where do fifteen years of daily PE, PB, PS, PEG and market
+answering a harder question: where do fifteen years of daily PE, PB, PS and market
 capitalisation actually come from, given that the target is not a spreadsheet but a qlib binary
 dataset whose values must line up day-for-day with the price columns already on disk.
 
@@ -87,9 +87,7 @@ from local files and stay perfectly aligned with the calendar.
 Market capitalisation is raw close multiplied by share count, and total market capitalisation uses
 total shares while 流通市值 uses 流通股本. The three ratio fields divide it by the corresponding
 trailing-twelve-month figure: PE(TTM) by parent net profit, PB by parent equity from the latest
-balance sheet, and PS(TTM) by total operating revenue. PEG is PE divided by the trailing net profit
-growth rate in percent, defined only where profit is growing and PE is positive, which is the
-standard Chinese-market convention.
+balance sheet, and PS(TTM) by total operating revenue.
 
 Reconstructing trailing-twelve-month figures required care, because Eastmoney reports
 year-to-date cumulative amounts. Single-quarter values are recovered by differencing consecutive
@@ -221,16 +219,14 @@ lines and preserved everything already on disk.
 
 The pipeline inherits the vendor's universe and cannot see delisted names, so historical coverage
 of the A-share cross-section is incomplete in the survivorship direction described above. Quarterly
-margins are undefined for issuers without an operating cost line. PEG is inherently sparse, because
-it is undefined whenever profit growth is negative or PE is negative, and it is NaN for roughly a
-fifth to a third of trading days depending on the issuer. Announcement dates before 2012 rest on
+margins are undefined for issuers without an operating cost line. Announcement dates before 2012 rest on
 statutory deadlines rather than vendor data, so they are conservative rather than precise. Finally,
 none of the fields are adjusted for corporate actions, which is correct for valuation ratios but
 means they must not be differenced across a share-issuance event without care.
 
 ## Conclusion
 
-The six requested fields can be produced for fifteen years and dumped into the existing qlib
+The five requested fields can be produced for fifteen years and dumped into the existing qlib
 dataset as native binary factors, and the implementation does so in a way that is point-in-time
 correct, resumable, additive and verified against known historical values. The three vendor
 endpoints that appear to solve the problem directly all fail on inspection, and the one that
