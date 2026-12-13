@@ -75,7 +75,9 @@ import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_QLIB_DIR = Path("~/.qlib/qlib_data/cn_data").expanduser()
+#: private mirror (prices synced by ``sync_provider.py``) -- dumping here instead of the
+#: official ``cn_data`` keeps the factor bins alive across the daily price update
+DEFAULT_QLIB_DIR = Path("~/.qlib/qlib_data/cn_data_fin").expanduser()
 DEFAULT_OUT = REPO_ROOT / "data" / "financial"
 DEFAULT_START = "2011-01-01"  # ~15 years
 
