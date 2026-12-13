@@ -135,6 +135,57 @@ date) — that is correct behaviour, not a bug; a missing tax column becomes 0 r
 row of an instrument whose history does not start in Q1 keeps its YTD value as if it were single-quarter
 (one bad quarter per instrument, at the very start of vendor history).
 
+### 2.6 Integration into the Alpha158 factor set
+
+The fields are ordinary qlib bins, so they are consumed as `$field` expressions exactly like `$close`;
+no change to `qlib/contrib/data` is needed. Two handler classes do the work:
+
+| File | Class | Columns | Content |
+|---|---|---|---|
+| `qsc_predict/alpha158_fin.py` | `Alpha158Fin` | 162 | the 158 standard price/volume features + the four raw ratios |
+| `qsc_predict/alpha158_fin_rolling.py` | `Alpha158FinRolling` | 282 | the above + 120 rolling statistics of the four ratios |
+
+Raw ratio features, appended after the standard block so the first 158 positions never shift:
+
+| Expression | Column | Note |
+|---|---|---|
+| `$pe_ttm` | `PE_TTM0` | signed; negatives stay negative |
+| `$pb` | `PB0` | |
+| `$ps_ttm` | `PS_TTM0` | not comparable across sectors without neutralisation |
+| `$main_margin_q` | `MAIN_MARGIN_Q0` | percent; NaN for insurers/brokers |
+
+The four ratios are already unit-free, so unlike `$open/$close` they are not divided by close; scaling is
+left to `ProcessInf` + `ZScoreNorm` + `Fillna` with `fit_start_time` / `fit_end_time` set.
+
+**Universe.** `circ_mv` is a size/liquidity proxy, not a value signal, so it is a dynamic filter rather
+than a feature: an instrument participates only on dates where `$circ_mv >= 8000000000` (80 亿元) and
+drops out on dates where `circ_mv` is unknown (`keep=False`). Implementation: `circ_mv_filter()` returns
+an `ExpressionDFilter` config, injected by `Alpha158Fin.__init__` unless `filter_pipe` is passed
+(`filter_pipe=[]` disables it). On the 2026-12-12 dataset it keeps 3,717 of 6,181 instruments. The filter
+evaluates `circ_mv` for every instrument and day, which costs about 195 s on full history at first handler
+construction; `circ_mv_filter(fstart_time=..., fend_time=...)` bounds the window when only recent years
+are needed.
+
+**Rolling extension.** Windows are 5x the price windows of `Alpha158DL`, `(25, 50, 100, 150, 300)`,
+because a ratio that refreshes quarterly barely moves over 5-60 days. Operators are `MA`, `STD`, `ROC`,
+`RANK`, `BETA`, `RSQR`, giving 4 fields x 6 ops x 5 windows = 120 columns named `<FIELD>_<OP><d>`, e.g.
+`PE_TTM_MA100`, `PB_STD150`, `MAIN_MARGIN_Q_RANK50`, `PE_TTM_BETA100`, `PB_RSQR100`. `ROC` is
+`Ref($f, d)/$f` and `BETA` is `Slope($f, d)/$f`, both scale-free like Alpha158's price ROC/BETA;
+`RSQR` is `Rsquare($f, d)` in 0 to 1.
+Consequence: the 300-day window keeps the first ~1.2 years of any 2011 start as NaN, so either start the
+train segment around 2012-03 or pass `windows=[25, 50, 100, 150]`.
+
+Measured 2026-12-12 against the dataset ending 2026-12-11 (3,719 cached symbols):
+
+| Check | Result |
+|---|---|
+| `dump` | 18,501 bins written, 94 skipped (existing/empty) |
+| column counts | default `Alpha158DL` 158, `Alpha158Fin` 162, `Alpha158FinRolling` 282 |
+| handler vs raw `D.features` expressions | bit-identical, max diff 0.0 for `PE_TTM_MA100`, `PB_STD100`, `PS_TTM_ROC300`, `MAIN_MARGIN_Q_RANK50`, `PE_TTM_BETA100`, `PB_RSQR100` |
+| bin values vs daily CSVs | max relative diff 5e-8 (float32), `SH600519` / `SZ000002` / `SH601318` |
+| universe floor | every loaded row >= 8e9; every excluded SH/SZ name with data stays below (max 6.96e9) |
+| long windows alive | `PE_TTM_RANK300` std 0.242, `PS_TTM_ROC300` std 0.159 over 708 non-null days |
+
 ---
 
 ## 3. Shared mechanics
@@ -170,7 +221,7 @@ therefore deletes every factor bin. This has already happened twice (2026-12-08 
 
 ---
 
-## 4. Current state (measured 2026-12-09, 10:20 local)
+## 4. Current state (measured 2026-12-09, 10:20 local; bins and dataset re-measured 2026-12-12)
 
 | Item | Value |
 |---|---|
@@ -183,7 +234,7 @@ therefore deletes every factor bin. This has already happened twice (2026-12-08 
 | fetch: errors file | 1 stale line (`SH600005 KeyError '公告日期'`, written before the skip patch) |
 | fetch: progress | 3,952 of 5,497 processed (71.9%), about 1,545 symbols remaining |
 | fetch: process | not running; the last run stopped at 3,500/5,053 on the 10:16 log line |
-| dump: factor bins | **0** for all five fields; the 2026-12-09 10:10 rebuild wiped the 2,415 written on 2026-12-07 |
+| dump: factor bins | 18,501 for 3,719 symbols as of 2026-12-12 (94 skipped); the 2026-12-12 08:00 price rebuild had wiped them again, so `dump` was re-run |
 
 Baseline quality from the 404-instrument snapshot (re-measure after the fetch completes): 1,517,331 rows,
 2011-01-04 to 2026-12-04, 1,343 / 3,800 / 3,865 rows per instrument (min/median/max); coverage `pe_ttm`
@@ -194,13 +245,14 @@ sampled instruments with zero mismatches and 3 absent.
 
 What is still missing before the factor set counts as done:
 
-1. About 1,545 symbols unfetched, plus confirmation that the 220 skips are genuinely delisted and not a
-   transient Sina outage (all 220 carry `JSONDecodeError`, which is also the transient-failure signature).
-2. Zero factor bins in the live dataset — a full `dump` is required, and again after every price rebuild.
-3. `all` is currently broken (see section 5), so the two-step flow is the only reliable path.
-4. No unit tests exist for the conversions or the guards.
-5. `check_financial_data.py` has a hard-coded 2026-12 tail cutoff and no per-year pass/fail logic.
-6. The baseline table in this document still describes 404 instruments, not the full universe.
+1. About 1,778 eligible symbols still unfetched: the 2026-12-12 dump covers 3,719 daily CSVs of 5,497.
+   A symbol with no CSV has no bins at all, so it is missing from `circ_mv` and the universe filter drops
+   it entirely. Separately, confirm the 220 skips are genuinely delisted and not a transient Sina outage
+   (all 220 carry `JSONDecodeError`, which is also the transient-failure signature).
+2. `all` is currently broken (see section 5), so the two-step flow is the only reliable path.
+3. No unit tests exist for the conversions or the guards.
+4. `check_financial_data.py` has a hard-coded 2026-12 tail cutoff and no per-year pass/fail logic.
+5. The baseline table in this document still describes 404 instruments, not the full universe.
 
 ---
 
@@ -403,6 +455,8 @@ against.
 | Date | Test | Dataset date | Result | Observed |
 |---|---|---|---|---|
 | 2026-12-09 | T0 baseline | 2026-12-08 | recorded | 3,719 daily CSVs, 220 skips, 0 factor bins |
+| 2026-12-12 | dump | 2026-12-11 | pass | 18,501 bins over 3,719 symbols, 94 skipped (re-run after the 08:00 price rebuild) |
+| 2026-12-12 | 2.6 handler checks | 2026-12-11 | pass | 158 / 162 / 282 columns (4 ops, then + `BETA`/`RSQR`); handler equals raw expressions (diff 0.0); universe 3,717 / 6,181; excluded names max `circ_mv` 6.96e9 |
 
 ## 10. References
 
@@ -411,3 +465,5 @@ against.
 3. [qlib bin dump utility](file:///f:/treaWorkSpace/Qlib/scripts/dump_bin.py)
 4. [Qlib documentation: data layer and .bin format](https://qlib.readthedocs.io/en/latest/component/data.html)
 5. [AkShare documentation](https://akshare.akfamily.xyz/data/stock/stock.html)
+6. [alpha158_fin.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin.py) — `Alpha158Fin` (section 2.6)
+7. [alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin_rolling.py) — `Alpha158FinRolling` (section 2.6)
