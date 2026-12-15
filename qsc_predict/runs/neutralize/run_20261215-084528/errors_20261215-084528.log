@@ -1,0 +1,48 @@
+Traceback (most recent call last):
+  File "F:\treaWorkSpace\Qlib\qsc_predict\workflow_alpha158_fin_rolling.py", line 642, in _run_window
+    handler = self.build_handler(window)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "F:\treaWorkSpace\Qlib\qsc_predict\workflow_alpha158_fin_rolling.py", line 497, in build_handler
+    return Alpha158FinRolling(**kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "F:\treaWorkSpace\Qlib\qsc_predict\alpha158_fin_rolling.py", line 103, in __init__
+    super().__init__(*args, **kwargs)
+  File "F:\treaWorkSpace\Qlib\qsc_predict\alpha158_fin.py", line 113, in __init__
+    super().__init__(*args, filter_pipe=filter_pipe, **kwargs)
+  File "F:\treaWorkSpace\Qlib\qlib\contrib\data\handler.py", line 129, in __init__
+    super().__init__(
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 508, in __init__
+    super().__init__(instruments, start_time, end_time, data_loader, **kwargs)
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 150, in __init__
+    self.setup_data()
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 659, in setup_data
+    self.fit_process_data()
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 527, in fit_process_data
+    self.process_data(with_fit=True)
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 607, in process_data
+    _learn_df = self._run_proc_l(_learn_df, self.learn_processors, with_fit=with_fit, check_for_infer=False)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "F:\treaWorkSpace\Qlib\qlib\data\dataset\handler.py", line 539, in _run_proc_l
+    df = proc(df)
+         ^^^^^^^^
+  File "F:\treaWorkSpace\Qlib\qsc_predict\neutralize.py", line 165, in __call__
+    industry = self._industry_exposure(datetimes, instruments)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "F:\treaWorkSpace\Qlib\qsc_predict\neutralize.py", line 220, in _industry_exposure
+    merged = pd.merge_asof(
+             ^^^^^^^^^^^^^^
+  File "D:\ProgramData\miniconda3\envs\qlib\Lib\site-packages\pandas\core\reshape\merge.py", line 930, in merge_asof
+    return op.get_result()
+           ^^^^^^^^^^^^^^^
+  File "D:\ProgramData\miniconda3\envs\qlib\Lib\site-packages\pandas\core\reshape\merge.py", line 2387, in get_result
+    join_index, left_indexer, right_indexer = self._get_join_info()
+                                              ^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ProgramData\miniconda3\envs\qlib\Lib\site-packages\pandas\core\reshape\merge.py", line 1447, in _get_join_info
+    (left_indexer, right_indexer) = self._get_join_indexers()
+                                    ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ProgramData\miniconda3\envs\qlib\Lib\site-packages\pandas\core\reshape\merge.py", line 2700, in _get_join_indexers
+    right_values = self._convert_values_for_libjoin(right_values, "right")
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ProgramData\miniconda3\envs\qlib\Lib\site-packages\pandas\core\reshape\merge.py", line 2643, in _convert_values_for_libjoin
+    raise ValueError(f"{side} keys must be sorted")
+ValueError: right keys must be sorted

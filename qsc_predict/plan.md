@@ -135,6 +135,57 @@ date) — that is correct behaviour, not a bug; a missing tax column becomes 0 r
 row of an instrument whose history does not start in Q1 keeps its YTD value as if it were single-quarter
 (one bad quarter per instrument, at the very start of vendor history).
 
+### 2.6 Integration into the Alpha158 factor set
+
+The fields are ordinary qlib bins, so they are consumed as `$field` expressions exactly like `$close`;
+no change to `qlib/contrib/data` is needed. Two handler classes do the work:
+
+| File | Class | Columns | Content |
+|---|---|---|---|
+| `qsc_predict/alpha158_fin.py` | `Alpha158Fin` | 162 | the 158 standard price/volume features + the four raw ratios |
+| `qsc_predict/alpha158_fin_rolling.py` | `Alpha158FinRolling` | 282 | the above + 120 rolling statistics of the four ratios |
+
+Raw ratio features, appended after the standard block so the first 158 positions never shift:
+
+| Expression | Column | Note |
+|---|---|---|
+| `$pe_ttm` | `PE_TTM0` | signed; negatives stay negative |
+| `$pb` | `PB0` | |
+| `$ps_ttm` | `PS_TTM0` | not comparable across sectors without neutralisation |
+| `$main_margin_q` | `MAIN_MARGIN_Q0` | percent; NaN for insurers/brokers |
+
+The four ratios are already unit-free, so unlike `$open/$close` they are not divided by close; scaling is
+left to `ProcessInf` + `ZScoreNorm` + `Fillna` with `fit_start_time` / `fit_end_time` set.
+
+**Universe.** `circ_mv` is a size/liquidity proxy, not a value signal, so it is a dynamic filter rather
+than a feature: an instrument participates only on dates where `$circ_mv >= 8000000000` (80 亿元) and
+drops out on dates where `circ_mv` is unknown (`keep=False`). Implementation: `circ_mv_filter()` returns
+an `ExpressionDFilter` config, injected by `Alpha158Fin.__init__` unless `filter_pipe` is passed
+(`filter_pipe=[]` disables it). On the 2026-12-12 dataset it keeps 3,717 of 6,181 instruments. The filter
+evaluates `circ_mv` for every instrument and day, which costs about 195 s on full history at first handler
+construction; `circ_mv_filter(fstart_time=..., fend_time=...)` bounds the window when only recent years
+are needed.
+
+**Rolling extension.** Windows are 5x the price windows of `Alpha158DL`, `(25, 50, 100, 150, 300)`,
+because a ratio that refreshes quarterly barely moves over 5-60 days. Operators are `MA`, `STD`, `ROC`,
+`RANK`, `BETA`, `RSQR`, giving 4 fields x 6 ops x 5 windows = 120 columns named `<FIELD>_<OP><d>`, e.g.
+`PE_TTM_MA100`, `PB_STD150`, `MAIN_MARGIN_Q_RANK50`, `PE_TTM_BETA100`, `PB_RSQR100`. `ROC` is
+`Ref($f, d)/$f` and `BETA` is `Slope($f, d)/$f`, both scale-free like Alpha158's price ROC/BETA;
+`RSQR` is `Rsquare($f, d)` in 0 to 1.
+Consequence: the 300-day window keeps the first ~1.2 years of any 2011 start as NaN, so either start the
+train segment around 2012-03 or pass `windows=[25, 50, 100, 150]`.
+
+Measured 2026-12-12 against the dataset ending 2026-12-11 (3,719 cached symbols):
+
+| Check | Result |
+|---|---|
+| `dump` | 18,501 bins written, 94 skipped (existing/empty) |
+| column counts | default `Alpha158DL` 158, `Alpha158Fin` 162, `Alpha158FinRolling` 282 |
+| handler vs raw `D.features` expressions | bit-identical, max diff 0.0 for `PE_TTM_MA100`, `PB_STD100`, `PS_TTM_ROC300`, `MAIN_MARGIN_Q_RANK50`, `PE_TTM_BETA100`, `PB_RSQR100` |
+| bin values vs daily CSVs | max relative diff 5e-8 (float32), `SH600519` / `SZ000002` / `SH601318` |
+| universe floor | every loaded row >= 8e9; every excluded SH/SZ name with data stays below (max 6.96e9) |
+| long windows alive | `PE_TTM_RANK300` std 0.242, `PS_TTM_ROC300` std 0.159 over 708 non-null days |
+
 ---
 
 ## 3. Shared mechanics
@@ -170,7 +221,7 @@ therefore deletes every factor bin. This has already happened twice (2026-12-08 
 
 ---
 
-## 4. Current state (measured 2026-12-09, 10:20 local)
+## 4. Current state (measured 2026-12-09, 10:20 local; bins and dataset re-measured 2026-12-12)
 
 | Item | Value |
 |---|---|
@@ -183,7 +234,7 @@ therefore deletes every factor bin. This has already happened twice (2026-12-08 
 | fetch: errors file | 1 stale line (`SH600005 KeyError '公告日期'`, written before the skip patch) |
 | fetch: progress | 3,952 of 5,497 processed (71.9%), about 1,545 symbols remaining |
 | fetch: process | not running; the last run stopped at 3,500/5,053 on the 10:16 log line |
-| dump: factor bins | **0** for all five fields; the 2026-12-09 10:10 rebuild wiped the 2,415 written on 2026-12-07 |
+| dump: factor bins | 18,501 for 3,719 symbols as of 2026-12-12 (94 skipped); the 2026-12-12 08:00 price rebuild had wiped them again, so `dump` was re-run |
 
 Baseline quality from the 404-instrument snapshot (re-measure after the fetch completes): 1,517,331 rows,
 2011-01-04 to 2026-12-04, 1,343 / 3,800 / 3,865 rows per instrument (min/median/max); coverage `pe_ttm`
@@ -194,13 +245,14 @@ sampled instruments with zero mismatches and 3 absent.
 
 What is still missing before the factor set counts as done:
 
-1. About 1,545 symbols unfetched, plus confirmation that the 220 skips are genuinely delisted and not a
-   transient Sina outage (all 220 carry `JSONDecodeError`, which is also the transient-failure signature).
-2. Zero factor bins in the live dataset — a full `dump` is required, and again after every price rebuild.
-3. `all` is currently broken (see section 5), so the two-step flow is the only reliable path.
-4. No unit tests exist for the conversions or the guards.
-5. `check_financial_data.py` has a hard-coded 2026-12 tail cutoff and no per-year pass/fail logic.
-6. The baseline table in this document still describes 404 instruments, not the full universe.
+1. About 1,778 eligible symbols still unfetched: the 2026-12-12 dump covers 3,719 daily CSVs of 5,497.
+   A symbol with no CSV has no bins at all, so it is missing from `circ_mv` and the universe filter drops
+   it entirely. Separately, confirm the 220 skips are genuinely delisted and not a transient Sina outage
+   (all 220 carry `JSONDecodeError`, which is also the transient-failure signature).
+2. `all` is currently broken (see section 5), so the two-step flow is the only reliable path.
+3. No unit tests exist for the conversions or the guards.
+4. `check_financial_data.py` has a hard-coded 2026-12 tail cutoff and no per-year pass/fail logic.
+5. The baseline table in this document still describes 404 instruments, not the full universe.
 
 ---
 
@@ -403,11 +455,304 @@ against.
 | Date | Test | Dataset date | Result | Observed |
 |---|---|---|---|---|
 | 2026-12-09 | T0 baseline | 2026-12-08 | recorded | 3,719 daily CSVs, 220 skips, 0 factor bins |
+| 2026-12-12 | dump | 2026-12-11 | pass | 18,501 bins over 3,719 symbols, 94 skipped (re-run after the 08:00 price rebuild) |
+| 2026-12-12 | 2.6 handler checks | 2026-12-11 | pass | 158 / 162 / 282 columns (4 ops, then + `BETA`/`RSQR`); handler equals raw expressions (diff 0.0); universe 3,717 / 6,181; excluded names max `circ_mv` 6.96e9 |
+| 2026-12-13 | provider mirror + re-dump | 2026-12-07 | pass | `cn_data_fin` built with 80,329 hard links (0.88 GB shared, no extra disk); 18,501 bins re-dumped into `cn_data`; 3,719 symbols carry `circ_mv`; workflow default switched to the mirror |
+| 2026-12-13 | workflow single window | 2026-12-04 | pass | CSI300, train 2021 / valid 2022 / test 2023; IC 0.0073, Rank IC 0.0106, 282 features, 244 days, no failed window, no `errors_*.log` |
+| 2026-12-13 | workflow 10-window regression | 2026-12-04 | pass | CSI300, windows w00…w09 (test 2016…2025); 10/10 ok; mean IC 0.0273, mean Rank IC 0.0338, mean excess AR 6.8 %; decay analysed in §10 |
 
-## 10. References
+## 10. 滚动回测近期表现衰减归因（2026-12-13）
+
+### 10.1 实验配置
+
+| 项目 | 取值 |
+|---|---|
+| 运行目录 | `qsc_predict/runs/run_20261213-185602` |
+| 股票池 | `csi300`（字符串口径，`circ_mv >= 80 亿` 动态过滤生效） |
+| 窗口 | 训练 4 年 / 验证 1 年 / 测试 1 年，步长 1 年，共 10 个（w00 测试 2016 → w09 测试 2025） |
+| 模型 | LightGBM，200 轮，`early_stopping_rounds=50`，`lr=0.05`，`num_leaves=63` |
+| 标签 | `Ref($close,-5)/Ref($close,-1)-1`，即 **5 日前向收益** |
+| 组合 | `TopkDropout(topk=50, n_drop=5)`，**每日调仓**；成本 0.05 % 开 / 0.15 % 平，最低 5 元 |
+| 因子 | 282 列 = 158 量价 + 4 原始基本面比值 + 4 字段 × 6 算子 × 5 窗口 |
+
+**口径说明（重要）**：下文 `Rank IC` 指“每个交易日对预测与 5 日标签做 Spearman 相关，再对交易日取均值”，与 qlib `SigAnaRecord` 输出的 `Rank IC` 逐窗口吻合（见 10.3 表）。分析过程中曾误用 1 日标签，得到偏低的数值，已全部按 5 日标签重算；表中数字为修正后的最终口径。
+
+### 10.2 结论摘要
+
+1. **衰减是持续性的，不是单年噪声**：日均 Rank IC 从 w00 的 0.0795（t=8.03）降至 w09 的 0.0005（t=0.05），IC 为正的天数占比从 70.5 % 降到 49.4 %。
+2. **2023 年是制度性断裂**：w07 的 4 个季度全负（-0.021 / -0.026 / -0.048 / -0.015），而 w08（训练窗后移一年）4 个季度全正 —— 说明不是模型失效，而是因子方向与前 4 年相反，定长窗口无法及时适应。
+3. **成本地板约 4.8 %/年**：毛超额在后期已低于该地板；信号是 5 日标签但策略每日调仓，成本与换手率无关（top50 换手从 39 % 降到 13 %，拖累仍为 0.00019–0.00020/日）。
+4. **模型权重过度集中于基本面**：基本面衍生特征的分裂占比从 w04 的 47.9 % 升到 w08 的 83.7 %，而基本面覆盖率仅 87.8 %（`MAIN_MARGIN_Q` 73.0 %）、日频信息量薄，恰与最差的三年重合。
+5. **预测向大盘漂移**：预测与 `log(circ_mv)` 的截面秩相关从 w00 的 0.056 升到 w09 的 0.187，而大盘股横截面 alpha 更薄。
+
+### 10.3 逐窗口信号质量
+
+| 窗口 | 测试年 | 日均 Rank IC | t 值 | IC>0 天数占比 | qlib `Rank IC` |
+|---|---|---|---|---|---|
+| w00_2011_2016 | 2016 | 0.0795 | 8.03 | 70.5 % | 0.0801 |
+| w01_2012_2017 | 2017 | 0.0809 | 12.68 | 82.8 % | 0.0805 |
+| w02_2013_2018 | 2018 | 0.0632 | 8.28 | 69.1 % | 0.0635 |
+| w03_2014_2019 | 2019 | 0.0347 | 3.66 | 58.6 % | 0.0349 |
+| w04_2015_2020 | 2020 | 0.0360 | 4.11 | 60.1 % | 0.0361 |
+| w05_2016_2021 | 2021 | 0.0160 | 2.06 | 55.6 % | 0.0149 |
+| w06_2017_2022 | 2022 | 0.0186 | 2.40 | 58.7 % | 0.0189 |
+| w07_2018_2023 | 2023 | **-0.0189** | -2.41 | 41.7 % | -0.0192 |
+| w08_2019_2024 | 2024 | 0.0282 | 4.08 | 59.9 % | 0.0281 |
+| w09_2020_2025 | 2025 | 0.0005 | 0.05 | 49.4 % | 0.0006 |
+
+负 IC 季度数：w00–w04 为 0，w05 为 1，w06 为 2，w07 为 4，w08 为 0，w09 为 2。
+
+### 10.4 单因子 IC（5 日标签，CSI300）
+
+早期（2016–2018）与近期（2023–2025）对比：
+
+| 因子 | 2016-2018 | 2023-2025 | Δ |
+|---|---|---|---|
+| ROC20 | 0.033 | 0.007 | **-0.026** |
+| QTLU60 | 0.015 | -0.007 | -0.022 |
+| STD20 | -0.009 | -0.042 | -0.033 |
+| KLEN | -0.026 | -0.049 | -0.023 |
+| MAIN_MARGIN_Q0 | 0.012 | -0.008 | -0.020 |
+| PB0 | -0.031 | -0.042 | -0.011 |
+| MIN60 | 0.030 | 0.033 | +0.003 |
+| PB_BETA300 | 0.027 | 0.040 | +0.014 |
+| KMID | -0.023 | 0.008 | +0.032 |
+| CORD30 | -0.049 | -0.021 | +0.028 |
+| PE_TTM0 | -0.040 | -0.028 | +0.012 |
+| PS_TTM0 | -0.030 | -0.018 | +0.012 |
+| PS_TTM_STD50 | -0.034 | -0.034 | 0.000 |
+| BETA60 | -0.000 | -0.004 | -0.003 |
+
+关键因子的逐年序列（2016 → 2026）：
+
+| 因子 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ROC20 | 0.073 | 0.010 | 0.016 | 0.035 | 0.005 | 0.016 | 0.030 | 0.005 | 0.003 | 0.013 | 0.013 |
+| STD20 | -0.037 | -0.008 | 0.017 | -0.013 | 0.008 | -0.018 | -0.023 | -0.077 | -0.057 | 0.007 | -0.047 |
+| QTLU60 | 0.050 | -0.012 | 0.006 | 0.023 | 0.005 | 0.035 | 0.036 | -0.022 | -0.017 | 0.018 | -0.027 |
+| KLEN | -0.051 | -0.017 | -0.009 | -0.004 | 0.007 | -0.037 | -0.042 | -0.078 | -0.059 | -0.010 | -0.064 |
+| MIN60 | 0.080 | 0.006 | 0.004 | 0.016 | -0.023 | 0.043 | 0.051 | 0.043 | 0.038 | 0.017 | 0.043 |
+| PB0 | -0.048 | -0.010 | -0.033 | 0.029 | 0.061 | -0.040 | -0.053 | -0.075 | -0.054 | 0.004 | -0.057 |
+
+解读：早期把 IC 顶到 0.08 的是 ROC/QTLU 这一族短周期量价因子，现已接近 0；波动类（STD20、KLEN）从弱负变强负，等于符号漂移。MIN60 与 `PB_BETA300` 是少数逆势增强的因子。
+
+### 10.5 成本拖累（每日调仓 vs 5 日标签）
+
+| 窗口 | 毛超额（日） | 净超额（日） | 年化拖累 |
+|---|---|---|---|
+| w00 | 0.00090 | 0.00076 | 3.5 % |
+| w01 | 0.00019 | 0.00012 | 1.6 % |
+| w02 | 0.00041 | 0.00028 | 3.5 % |
+| w03 | 0.00002 | -0.00018 | 4.9 % |
+| w04 | 0.00017 | -0.00003 | 5.1 % |
+| w05 | 0.00044 | 0.00024 | 4.9 % |
+| w06 | 0.00048 | 0.00028 | 5.0 % |
+| w07 | -0.00001 | -0.00021 | 5.0 % |
+| w08 | 0.00019 | 0.00000 | 4.7 % |
+| w09 | 0.00006 | -0.00012 | 4.8 % |
+
+top50 换手率 0.390 → 0.130，预测自相关（score persist）0.664 → 0.885，即预测越来越稳，但成本拖累几乎不变 —— 因为拖累来自“每日调仓”这一结构性设定，而非预测不稳定。
+
+### 10.6 模型权重与风格
+
+| 窗口 | 基本面分裂占比 | 规模倾斜（与 log circ_mv 秩相关） |
+|---|---|---|
+| w00 | 59.9 % | 0.056 |
+| w01 | 56.8 % | 0.080 |
+| w02 | 54.9 % | -0.003 |
+| w03 | 50.4 % | 0.104 |
+| w04 | 47.9 % | 0.097 |
+| w05 | 53.3 % | 0.108 |
+| w06 | 60.0 % | 0.034 |
+| w07 | 61.2 % | -0.023 |
+| w08 | **83.7 %** | 0.098 |
+| w09 | 68.1 % | **0.187** |
+
+基本面字段的面板覆盖率：`PE_TTM` / `PB` / `PS_TTM` 为 87.8 %，`MAIN_MARGIN_Q` 为 73.0 %。季度频率、5 日窗口内基本不变，单因子 IC 上限约 ±0.04，难以支撑 60–80 % 的分裂占比。
+
+### 10.7 已排除的原因
+
+| 假设 | 证据 | 结论 |
+|---|---|---|
+| 过拟合 | `l2.train` 0.89–0.95，`l2.valid` 0.99–1.02 | 排除 |
+| 股票池缩水 | 过滤后每日标的数 247–268 | 排除 |
+| 换手恶化 | 预测持续性上升、top50 换手下降 | 排除 |
+| 横截面离散度塌陷 | CSI300 日收益截面标准差稳定在 1.6 %–2.7 % | 排除 |
+
+### 10.8 改进建议（按性价比排序）
+
+1. **让调仓频率匹配 5 日标签**：每 5 日调仓，或把 `n_drop` 提到 15–20。成本拖累可从约 4.8 %/年降到约 1 %/年，等于所有窗口白送 3.5–4 个百分点。
+2. **缩短训练窗或用验证集选择**：2 年训练 + 1 年验证，按 `valid` IC 决定是否采用；w08 的证据说明更近的训练窗对制度切换更友好。
+3. **剔除或降权不稳定因子族**：ROC / QTLU / KLEN 方向已漂移，可只保留 60 日以上窗口，或改用滚动 IC 加权（只改 handler 参数，不动流程）。
+4. **提升基本面质量**：补齐 `MAIN_MARGIN_Q` 的 27 % 缺口，或让覆盖率更高的字段承担主力。
+5. **风格中性化**：对预测或标签做市值/行业中性化，避免把 beta 当 alpha。
+
+### 10.9 复现
+
+| 用途 | 位置 |
+|---|---|
+| 主回归产物 | `qsc_predict/runs/run_20261213-185602/`（`metrics_*.csv`、10 × `pred_*.csv`、10 × `model_*.pkl`） |
+| 逐窗口 IC / 规模倾斜 | `%TEMP%\qsc_decay_v2.py` |
+| 因子逐年 IC | 同上（`PICK` 列表内） |
+| 成本拖累 / 换手 / 风格 | `%TEMP%\qsc_decay_cost.py` |
+| 季度 IC | `%TEMP%\qsc_decay_quarterly.py` |
+| IC 口径校验 | `%TEMP%\qsc_ic_check.py` |
+| 回归命令 | `python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2026-12-13 --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --instruments csi300 --keep-runs 5` |
+
+方法论提醒：`l2.train` / `l2.valid` 是 MSE 量级指标，无法反映 IC 衰减；判断信号是否失效要看 `Rank IC` 的 t 值（本次从 12.7 掉到 0.05）。
+
+---
+
+## 11. Rolling-window decay attribution (2026-12-13, English)
+
+### 11.1 Setup
+
+| Item | Value |
+|---|---|
+| Run directory | `qsc_predict/runs/run_20261213-185602` |
+| Universe | `csi300` (string form, so the dynamic `circ_mv >= 8e9` filter applies) |
+| Windows | 4 y train / 1 y valid / 1 y test, step 1 y, 10 windows (w00 tests 2016 → w09 tests 2025) |
+| Model | LightGBM, 200 rounds, `early_stopping_rounds=50`, `lr=0.05`, `num_leaves=63` |
+| Label | `Ref($close,-5)/Ref($close,-1)-1`, i.e. **5-day forward return** |
+| Portfolio | `TopkDropout(topk=50, n_drop=5)`, **daily rebalancing**; 0.05 % open / 0.15 % close, 5 CNY minimum |
+| Features | 282 columns = 158 price-volume + 4 raw ratios + 4 fields × 6 operators × 5 windows |
+
+**Measurement note.** `Rank IC` below means "per-day Spearman correlation between prediction and the 5-day label, averaged over days". It matches qlib's `SigAnaRecord` `Rank IC` window by window (see 11.3). An earlier pass of this analysis used a 1-day label and produced understated numbers; every figure here has been recomputed with the 5-day label.
+
+### 11.2 Summary
+
+1. **The decay is persistent, not one bad year**: mean daily Rank IC falls from 0.0795 (t = 8.03) in w00 to 0.0005 (t = 0.05) in w09; the share of positive-IC days drops from 70.5 % to 49.4 %.
+2. **2023 is a regime break**: all four quarters of w07 are negative (-0.021 / -0.026 / -0.048 / -0.015), while w08 (train window shifted one year later) is positive in all four quarters. The model did not break; the factor directions reversed relative to the preceding four years and a fixed 4-year window cannot adapt in time.
+3. **A ~4.8 %/year cost floor**: gross excess return in the late windows sits below it. The label is 5-day but the strategy trades every day, and the drag is independent of turnover (top-50 churn falls from 39 % to 13 %, drag stays at 0.00019–0.00020/day).
+4. **Weight over-concentration in fundamentals**: fundamental split share rises from 47.9 % (w04) to 83.7 % (w08), yet coverage is only 87.8 % (`MAIN_MARGIN_Q` 73.0 %) and the daily information content is thin — exactly overlapping the three worst years.
+5. **Predictions drift to large caps**: cross-sectional rank correlation with `log(circ_mv)` rises from 0.056 (w00) to 0.187 (w09), where cross-sectional alpha is thinner.
+
+### 11.3 Signal quality per window
+
+| Window | Test year | Mean Rank IC | t | Positive days | qlib `Rank IC` |
+|---|---|---|---|---|---|
+| w00_2011_2016 | 2016 | 0.0795 | 8.03 | 70.5 % | 0.0801 |
+| w01_2012_2017 | 2017 | 0.0809 | 12.68 | 82.8 % | 0.0805 |
+| w02_2013_2018 | 2018 | 0.0632 | 8.28 | 69.1 % | 0.0635 |
+| w03_2014_2019 | 2019 | 0.0347 | 3.66 | 58.6 % | 0.0349 |
+| w04_2015_2020 | 2020 | 0.0360 | 4.11 | 60.1 % | 0.0361 |
+| w05_2016_2021 | 2021 | 0.0160 | 2.06 | 55.6 % | 0.0149 |
+| w06_2017_2022 | 2022 | 0.0186 | 2.40 | 58.7 % | 0.0189 |
+| w07_2018_2023 | 2023 | **-0.0189** | -2.41 | 41.7 % | -0.0192 |
+| w08_2019_2024 | 2024 | 0.0282 | 4.08 | 59.9 % | 0.0281 |
+| w09_2020_2025 | 2025 | 0.0005 | 0.05 | 49.4 % | 0.0006 |
+
+Negative quarters: 0 for w00–w04, 1 for w05, 2 for w06, 4 for w07, 0 for w08, 2 for w09.
+
+### 11.4 Single-factor IC (5-day label, CSI300)
+
+Early (2016–2018) versus late (2023–2025):
+
+| Factor | 2016-2018 | 2023-2025 | Δ |
+|---|---|---|---|
+| ROC20 | 0.033 | 0.007 | **-0.026** |
+| QTLU60 | 0.015 | -0.007 | -0.022 |
+| STD20 | -0.009 | -0.042 | -0.033 |
+| KLEN | -0.026 | -0.049 | -0.023 |
+| MAIN_MARGIN_Q0 | 0.012 | -0.008 | -0.020 |
+| PB0 | -0.031 | -0.042 | -0.011 |
+| MIN60 | 0.030 | 0.033 | +0.003 |
+| PB_BETA300 | 0.027 | 0.040 | +0.014 |
+| KMID | -0.023 | 0.008 | +0.032 |
+| CORD30 | -0.049 | -0.021 | +0.028 |
+| PE_TTM0 | -0.040 | -0.028 | +0.012 |
+| PS_TTM0 | -0.030 | -0.018 | +0.012 |
+| PS_TTM_STD50 | -0.034 | -0.034 | 0.000 |
+| BETA60 | -0.000 | -0.004 | -0.003 |
+
+Year-by-year series for the key factors (2016 → 2026):
+
+| Factor | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ROC20 | 0.073 | 0.010 | 0.016 | 0.035 | 0.005 | 0.016 | 0.030 | 0.005 | 0.003 | 0.013 | 0.013 |
+| STD20 | -0.037 | -0.008 | 0.017 | -0.013 | 0.008 | -0.018 | -0.023 | -0.077 | -0.057 | 0.007 | -0.047 |
+| QTLU60 | 0.050 | -0.012 | 0.006 | 0.023 | 0.005 | 0.035 | 0.036 | -0.022 | -0.017 | 0.018 | -0.027 |
+| KLEN | -0.051 | -0.017 | -0.009 | -0.004 | 0.007 | -0.037 | -0.042 | -0.078 | -0.059 | -0.010 | -0.064 |
+| MIN60 | 0.080 | 0.006 | 0.004 | 0.016 | -0.023 | 0.043 | 0.051 | 0.043 | 0.038 | 0.017 | 0.043 |
+| PB0 | -0.048 | -0.010 | -0.033 | 0.029 | 0.061 | -0.040 | -0.053 | -0.075 | -0.054 | 0.004 | -0.057 |
+
+The short-horizon reversal/momentum family (ROC, QTLU) carried the early 0.08 IC and is now ~0. Volatility factors (STD20, KLEN) went from mildly negative to strongly negative, i.e. their sign flipped. MIN60 and `PB_BETA300` are the few that strengthened.
+
+### 11.5 Cost drag (daily rebalancing versus 5-day label)
+
+| Window | Gross excess (daily) | Net excess (daily) | Annualised drag |
+|---|---|---|---|
+| w00 | 0.00090 | 0.00076 | 3.5 % |
+| w01 | 0.00019 | 0.00012 | 1.6 % |
+| w02 | 0.00041 | 0.00028 | 3.5 % |
+| w03 | 0.00002 | -0.00018 | 4.9 % |
+| w04 | 0.00017 | -0.00003 | 5.1 % |
+| w05 | 0.00044 | 0.00024 | 4.9 % |
+| w06 | 0.00048 | 0.00028 | 5.0 % |
+| w07 | -0.00001 | -0.00021 | 5.0 % |
+| w08 | 0.00019 | 0.00000 | 4.7 % |
+| w09 | 0.00006 | -0.00012 | 4.8 % |
+
+Top-50 churn falls from 0.390 to 0.130 and score persistence rises from 0.664 to 0.885, so the forecasts became steadier while the drag stayed flat: it is structural, caused by rebalancing daily against a 5-day signal.
+
+### 11.6 Model weights and style
+
+| Window | Fundamental split share | Size tilt (rank corr with log circ_mv) |
+|---|---|---|
+| w00 | 59.9 % | 0.056 |
+| w01 | 56.8 % | 0.080 |
+| w02 | 54.9 % | -0.003 |
+| w03 | 50.4 % | 0.104 |
+| w04 | 47.9 % | 0.097 |
+| w05 | 53.3 % | 0.108 |
+| w06 | 60.0 % | 0.034 |
+| w07 | 61.2 % | -0.023 |
+| w08 | **83.7 %** | 0.098 |
+| w09 | 68.1 % | **0.187** |
+
+Panel coverage: `PE_TTM` / `PB` / `PS_TTM` 87.8 %, `MAIN_MARGIN_Q` 73.0 %. The fields are quarterly, constant within a 5-day window, and single-factor IC tops out around ±0.04 — not enough to justify 60–80 % of the splits.
+
+### 11.7 Ruled out
+
+| Hypothesis | Evidence | Verdict |
+|---|---|---|
+| Overfitting | `l2.train` 0.89–0.95, `l2.valid` 0.99–1.02 | ruled out |
+| Universe shrinkage | 247–268 names per day after filtering | ruled out |
+| Deteriorating turnover | persistence up, top-50 churn down | ruled out |
+| Collapsing dispersion | CSI300 cross-sectional daily σ steady at 1.6 %–2.7 % | ruled out |
+
+### 11.8 Recommendations, in order of expected payoff
+
+1. **Match the rebalancing horizon to the 5-day label**: rebalance every 5 days, or raise `n_drop` to 15–20. Drag drops from ~4.8 % to ~1 %/year, worth 3.5–4 pp in every window.
+2. **Shorten the training window or select with the validation year**: 2 y train + 1 y valid, adopt only when valid IC supports it; w08 shows a nearer window copes better with regime breaks.
+3. **Drop or down-weight unstable families**: ROC / QTLU / KLEN have flipped sign; keep only windows ≥ 60 days, or move to rolling-IC weighting (handler parameters only, no workflow change).
+4. **Improve fundamental coverage**: close the 27 % `MAIN_MARGIN_Q` gap, or let better-covered fields carry the weight.
+5. **Neutralise style**: size/sector-neutralise the prediction or the label so beta is not booked as alpha.
+
+### 11.9 Reproduction
+
+| Purpose | Location |
+|---|---|
+| Main artefacts | `qsc_predict/runs/run_20261213-185602/` (`metrics_*.csv`, 10 × `pred_*.csv`, 10 × `model_*.pkl`) |
+| Per-window IC / size tilt | `%TEMP%\qsc_decay_v2.py` |
+| Factor IC by year | same script (`PICK` list) |
+| Cost drag / churn / style | `%TEMP%\qsc_decay_cost.py` |
+| Quarterly IC | `%TEMP%\qsc_decay_quarterly.py` |
+| IC definition cross-check | `%TEMP%\qsc_ic_check.py` |
+| Regression command | `python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2026-12-13 --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --instruments csi300 --keep-runs 5` |
+
+Methodology reminder: `l2.train` / `l2.valid` are MSE-scale numbers and cannot reveal IC decay. Whether the signal still works has to be judged from the t-statistic of `Rank IC`, which moved from 12.7 to 0.05 here.
+
+---
+
+## 12. References
 
 1. [AkShareObtainFinacialData.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/AkShareObtainFinacialData.py)
 2. [check_financial_data.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/check_financial_data.py)
 3. [qlib bin dump utility](file:///f:/treaWorkSpace/Qlib/scripts/dump_bin.py)
 4. [Qlib documentation: data layer and .bin format](https://qlib.readthedocs.io/en/latest/component/data.html)
 5. [AkShare documentation](https://akshare.akfamily.xyz/data/stock/stock.html)
+6. [alpha158_fin.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin.py) — `Alpha158Fin` (section 2.6)
+7. [alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin_rolling.py) — `Alpha158FinRolling` (section 2.6)
+8. [workflow_alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/workflow_alpha158_fin_rolling.py) — rolling trainer used in §9 / §10
+9. [sync_provider.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/sync_provider.py) — keeps `cn_data_fin` alive across price updates

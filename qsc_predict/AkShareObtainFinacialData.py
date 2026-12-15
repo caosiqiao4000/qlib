@@ -75,7 +75,9 @@ import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_QLIB_DIR = Path("~/.qlib/qlib_data/cn_data").expanduser()
+#: private mirror (prices synced by ``sync_provider.py``) -- dumping here instead of the
+#: official ``cn_data`` keeps the factor bins alive across the daily price update
+DEFAULT_QLIB_DIR = Path("~/.qlib/qlib_data/cn_data_fin").expanduser()
 DEFAULT_OUT = REPO_ROOT / "data" / "financial"
 DEFAULT_START = "2011-01-01"  # ~15 years
 
@@ -93,6 +95,9 @@ A_SHARE_PREFIXES = ("SH60", "SH68", "SZ00", "SZ30", "BJ")
 SHARES_SUBDIR = "shares"
 QUARTERLY_SUBDIR = "quarterly"
 DAILY_SUBDIR = "daily"
+
+#: 申万 industry history, consumed by ``qsc_predict.neutralize.CSNeutralize``
+INDUSTRY_FILE = "industry_sw.csv"
 
 
 def log(msg: str) -> None:
@@ -619,6 +624,63 @@ def verify_bins(qlib_dir: Path, symbol: str, fields: Iterable[str], calendar: Li
         )
 
 
+def _qlib_symbol(code: str) -> Optional[str]:
+    """6-digit vendor code -> qlib symbol (``SH600000`` / ``SZ000001`` / ``BJ430047``)."""
+    code = str(code).strip().zfill(6)
+    if code.startswith(("600", "601", "603", "605", "688", "689")):
+        return "SH" + code
+    if code.startswith(("000", "001", "002", "003", "300", "301")):
+        return "SZ" + code
+    if code.startswith(("43", "83", "87", "88", "92")):
+        return "BJ" + code
+    return None
+
+
+def fetch_industry(out: Path) -> pd.DataFrame:
+    """申万 industry classification history, one request for the whole market.
+
+    ``stock_industry_clf_hist_sw`` returns ``symbol / start_date / industry_code`` rows where
+    each row is valid from ``start_date`` until the next row of that symbol, so the result is
+    point-in-time instead of today's snapshot.  ``industry_l1`` is the 2-digit prefix of the
+    6-digit 申万 code (e.g. ``480301 -> 48``, 银行), which is the granularity used for
+    neutralisation: L2 would leave some groups with a handful of names.
+    """
+    raw = _retry(lambda: ak.stock_industry_clf_hist_sw())
+    if raw is None or raw.empty:
+        raise ValueError("empty 申万 classification history")
+    for col in ("symbol", "start_date", "industry_code"):
+        if col not in raw.columns:
+            raise KeyError(f"missing column {col!r} in stock_industry_clf_hist_sw")
+
+    df = pd.DataFrame(
+        {
+            "code": raw["symbol"].astype(str).str.strip().str.zfill(6),
+            "start_date": pd.to_datetime(raw["start_date"], errors="coerce"),
+            "industry_code": pd.to_numeric(raw["industry_code"], errors="coerce"),
+        }
+    )
+    df = df.dropna(subset=["start_date", "industry_code"])
+    df["symbol"] = df["code"].map(_qlib_symbol)
+    df = df.dropna(subset=["symbol"])
+    df["industry_l1"] = (df["industry_code"].astype("int64") // 10000).astype("int64")
+    df = df[df["industry_l1"] > 0]
+    df = df.sort_values(["symbol", "start_date"]).drop_duplicates(["symbol", "start_date"], keep="last")
+    df = df[["symbol", "start_date", "industry_code", "industry_l1"]].reset_index(drop=True)
+
+    path = Path(out).expanduser() / INDUSTRY_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    log(
+        f"industry: {df['symbol'].nunique()} symbols, {df['industry_l1'].nunique()} L1 groups, "
+        f"{df['start_date'].min().date()} -> {df['start_date'].max().date()} -> {path}"
+    )
+    return df
+
+
+def cmd_industry(args) -> None:
+    fetch_industry(Path(args.out).expanduser())
+
+
 def cmd_status(args) -> None:
     out = Path(args.out).expanduser()
     for kind in (SHARES_SUBDIR, QUARTERLY_SUBDIR, DAILY_SUBDIR):
@@ -675,6 +737,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="show cache state")
     p_status.add_argument("--out", default=str(DEFAULT_OUT))
     p_status.set_defaults(func=cmd_status)
+
+    #: 申万 industry history, used as the industry exposure of label neutralisation
+    p_industry = sub.add_parser("industry", help="fetch the 申万 industry classification history")
+    p_industry.add_argument("--out", default=str(DEFAULT_OUT), help="cache directory")
+    p_industry.set_defaults(func=cmd_industry)
     return parser
 
 
