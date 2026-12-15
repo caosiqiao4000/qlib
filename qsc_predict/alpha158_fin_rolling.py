@@ -15,9 +15,10 @@ touching ``qlib/contrib/data``:
     PE_TTM_BETA100 Slope($pe_ttm, 100)/$pe_ttm       trend per day, relative to level
     PB_RSQR100     Rsquare($pb, 100)          how linear that trend is, 0 to 1
 
-The generated set is 162 + len(FUND_FIELDS) * len(include) * len(windows) columns and is
-appended after the standard Alpha158 columns, so nothing upstream shifts.  The default
-windows are ``(25, 50, 100, 150, 300)`` -- 5x the price windows.
+The generated set is 158 + len(FUND_FIELDS) * len(include) * len(windows) columns and is
+appended after the standard Alpha158 columns, so nothing upstream shifts.  Both blocks use
+``ROLLING_WINDOWS = (25, 50, 100, 150, 300)``, i.e. 5x Alpha158DL's price windows, so the
+price/volume factors share the horizon scale of the quarterly fundamentals.
 
 Usage::
 
@@ -36,14 +37,15 @@ Usage::
 The ``circ_mv >= 8e9`` universe filter is inherited from ``Alpha158Fin``.
 """
 
-from qsc_predict.alpha158_fin import FUND_FIELDS, Alpha158Fin
+from qsc_predict.alpha158_fin import FUND_FIELDS, PRICE_WINDOWS, ROLLING_WINDOWS, Alpha158Fin
 
-#: Alpha158DL's rolling windows; the fundamental windows below are a multiple of these
-PRICE_WINDOWS = (5, 10, 20, 30, 60)
-
-#: default rolling windows: 5x the price windows, because a ratio that refreshes quarterly
-#: barely moves over 5-60 days
-ROLLING_WINDOWS = tuple(w * 5 for w in PRICE_WINDOWS)
+__all__ = [
+    "Alpha158FinRolling",
+    "PRICE_WINDOWS",
+    "ROLLING_WINDOWS",
+    "ROLLING_OPS",
+    "rolling_fundamental_features",
+]
 
 #: default rolling operators, all of them scale-free or level-preserving
 ROLLING_OPS = ("MA", "STD", "ROC", "RANK", "BETA", "RSQR")
@@ -54,7 +56,7 @@ def rolling_fundamental_features(feature=FUND_FIELDS, windows=ROLLING_WINDOWS, i
 
     ``include`` picks the operators, mirroring the ``include`` key of the ``rolling`` block;
     an operator not in ``include`` is skipped.  Names are prefixed with the field so they
-    cannot collide with the ``$close``-based ``MA5``/``STD20``/``ROC60``/``RANK5`` columns.
+    cannot collide with the ``$close``-based ``MA25``/``STD100``/``ROC300`` columns.
     """
     fields = []
     names = []

@@ -24,6 +24,11 @@ Design notes
   built with :func:`qsc_predict.alpha158_fin.circ_mv_filter` instead of re-spelling the
   expression here, so the threshold and the "missing market cap is excluded" rule can only
   be defined once.
+* **Neutralisation.**  ``learn_processors`` residualise the label against ``log(circ_mv)``
+  and 申万 level-1 industry on the train span (``neutralize="size+industry"``), so the model
+  is fitted on the part of the forward return that size and industry do not explain.  The
+  test span keeps the raw return, so IC and the backtest stay comparable with runs that set
+  ``neutralize="none"``.
 * **Artefacts.**  Every invocation writes ``qsc_predict/runs/run_<YYYYmmdd-HHMMSS>/``
   containing ``manifest_<id>.json``, ``metrics_<id>.csv`` and per-window ``pred_*.csv`` /
   ``model_*.pkl``.  ``prune_runs`` keeps only the newest ``keep_runs`` directories, which
@@ -42,14 +47,18 @@ Usage::
                                       train_years=2, valid_years=1, test_years=1,
                                       step_years=1),
         model_kwargs={"num_boost_round": 200},
-        keep_runs=5,
+        keep_runs=12,
     )
     metrics, run_dir, removed = runner.run()
 
 or from the command line::
 
     python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 \
-        --train-years 4 --step-years 1 --keep-runs 5
+        --train-years 4 --step-years 1 --keep-runs 12 --run-group baseline
+
+Runs land in ``runs/run_<id>/`` by default.  ``--output-root PATH`` and ``--run-group
+NAME`` (shorthand for ``--output-root runs/NAME``) let independent experiments live in
+separate roots; retention is applied per root, so smoke tests cannot prune a baseline.
 
 ``PROVIDER_URI`` in the environment overrides the default dataset location, matching the
 convention of ``examples/benchmarks_dynamic/baseline/rolling_benchmark.py``.
@@ -93,7 +102,14 @@ from qlib.workflow.record_temp import PortAnaRecord, SigAnaRecord, SignalRecord
 from qsc_predict.alpha158_fin import MIN_CIRC_MV, circ_mv_filter
 from qsc_predict.alpha158_fin_rolling import Alpha158FinRolling
 
-__all__ = ["RollingWindow", "RollingRunner", "build_rolling_windows", "prune_runs", "main"]
+__all__ = [
+    "RollingWindow",
+    "RollingRunner",
+    "build_rolling_windows",
+    "prune_runs",
+    "resolve_output_root",
+    "main",
+]
 
 logger = get_module_logger("qsc_predict.rolling")
 
@@ -106,8 +122,16 @@ DEFAULT_PROVIDER_URI = os.environ.get("PROVIDER_URI") or "~/.qlib/qlib_data/cn_d
 #: root directory holding one ``run_<timestamp>`` folder per invocation
 DEFAULT_OUTPUT_ROOT = DIRNAME / "runs"
 
-#: how many ``run_*`` directories to retain
-DEFAULT_KEEP_RUNS = 5
+#: how many ``run_*`` directories to retain. Smoke tests and full 10-window runs share
+#: this quota, so a small value silently deletes the baselines a single-window test is
+#: being compared against.
+DEFAULT_KEEP_RUNS = 12
+
+#: universe by default. ``csi300`` leaves ~250 names after the ``circ_mv`` floor, so
+#: ``topk=50`` would select the top fifth of a very narrow pool; ``csi500`` roughly
+#: doubles it. Must stay a *string*: qlib only applies ``filter_pipe`` to a string
+#: universe, and an explicit symbol list would silently bypass the market-cap floor.
+DEFAULT_INSTRUMENTS = "csi500"
 
 #: prefix of a run directory; the timestamp follows so names sort chronologically
 RUN_PREFIX = "run_"
@@ -129,7 +153,26 @@ DEFAULT_LOOKBACK_DAYS = 460
 
 #: portfolio construction defaults of the backtest
 DEFAULT_TOPK = 50
-DEFAULT_N_DROP = 5
+#: n_drop counts names sold per decision and qlib assumes a daily decision, so it scales
+#: with the cadence. Measured on 10 rolling windows: (5 days, 25) beats the daily
+#: baseline in 7/10 windows (+2.68 pp mean), (5 days, 5) loses (-2.60 pp).
+DEFAULT_N_DROP = 25
+
+#: trading days between rebalances, matching the 5-day label
+DEFAULT_REBALANCE_DAYS = 5
+
+#: skip names that are suspended or limit-locked when picking the rebalance basket.
+#: With a 5-day cadence a blocked sell can only be retried on the next rebalance, so a
+#: stuck position costs up to 10 trading days instead of 2 under a daily cadence.
+DEFAULT_ONLY_TRADABLE = True
+
+#: exposures regressed out of the label before training.  The 10-window baseline showed the
+#: model was mostly trading style rather than alpha: corr(prediction, log(circ_mv)) rose to
+#: 0.19 and corr(IC, net excess) went negative (-0.21) while IC stayed flat.  ``"none"``
+#: restores the raw forward return.  ``"industry"`` needs
+#: ``python qsc_predict/AkShareObtainFinacialData.py industry`` to have run.
+DEFAULT_NEUTRALIZE = "size+industry"
+NEUTRALIZE_CHOICES = ("none", "size", "industry", "size+industry")
 
 #: columns printed by ``main`` after a run
 DISPLAY_METRICS = ("window", "status", "IC", "ICIR", "Rank IC", "Rank ICIR")
@@ -297,6 +340,25 @@ def configure_logging(level: str = "INFO") -> None:
     logger.setLevel(numeric)
 
 
+def resolve_output_root(output_root: Optional[Union[str, Path]] = None, run_group: Optional[str] = None) -> Path:
+    """Resolve where ``run_*`` folders live.
+
+    ``output_root`` wins when given, so an absolute path stays possible; otherwise
+    ``run_group`` nests under :data:`DEFAULT_OUTPUT_ROOT`.  Retention is per output root,
+    which is the point of grouping: a baseline in ``runs/baseline`` is never pruned by
+    smoke tests in ``runs/``.
+    """
+    if output_root:
+        return Path(output_root)
+    if run_group:
+        # a group must stay a single path component, otherwise "runs/../../x" would write
+        # outside the workspace and the retention sweep would follow it
+        if Path(run_group).name != run_group or run_group in (".", ".."):
+            raise ValueError(f"run_group must be a single directory name, got {run_group!r}")
+        return DEFAULT_OUTPUT_ROOT / run_group
+    return Path(DEFAULT_OUTPUT_ROOT)
+
+
 class RollingRunner:
     """Retrain ``Alpha158FinRolling`` once per rolling window and keep the artefacts.
 
@@ -318,6 +380,14 @@ class RollingRunner:
         Overrides merged into the LightGBM kwargs.
     topk, n_drop : int
         Portfolio construction of the backtest.
+    rebalance_days : int
+        Trading days between rebalances; defaults to the 5-day label horizon.
+    only_tradable : bool
+        Skip suspended / limit-locked names when picking the rebalance basket.
+    neutralize : str
+        Exposures regressed out of the label on the train span (``"none"``, ``"size"``,
+        ``"industry"`` or ``"size+industry"``).  Ignored when ``handler_kwargs`` already
+        carries ``learn_processors``.
     lookback_days : int
         Calendar days pulled back before ``train_start`` so rolling features are warm.
     log_level : str
@@ -334,6 +404,9 @@ class RollingRunner:
         model_kwargs: Optional[dict] = None,
         topk: int = DEFAULT_TOPK,
         n_drop: int = DEFAULT_N_DROP,
+        rebalance_days: int = DEFAULT_REBALANCE_DAYS,
+        only_tradable: bool = DEFAULT_ONLY_TRADABLE,
+        neutralize: str = DEFAULT_NEUTRALIZE,
         lookback_days: int = DEFAULT_LOOKBACK_DAYS,
         benchmark: str = DEFAULT_BENCHMARK,
         exchange_kwargs: Optional[dict] = None,
@@ -347,8 +420,12 @@ class RollingRunner:
             raise ValueError(f"topk must be >= 1, got {topk!r}")
         if n_drop < 0:
             raise ValueError(f"n_drop must be >= 0, got {n_drop!r}")
+        if rebalance_days < 1:
+            raise ValueError(f"rebalance_days must be >= 1, got {rebalance_days!r}")
         if lookback_days < 0:
             raise ValueError(f"lookback_days must be >= 0, got {lookback_days!r}")
+        if neutralize not in NEUTRALIZE_CHOICES:
+            raise ValueError(f"neutralize must be one of {NEUTRALIZE_CHOICES}, got {neutralize!r}")
 
         self.windows = list(windows)
         self.provider_uri = provider_uri
@@ -358,6 +435,9 @@ class RollingRunner:
         self.model_kwargs = dict(model_kwargs or {})
         self.topk = topk
         self.n_drop = n_drop
+        self.rebalance_days = rebalance_days
+        self.only_tradable = only_tradable
+        self.neutralize = neutralize
         self.lookback_days = lookback_days
         self.benchmark = benchmark
         # merge instead of replace, so a caller overriding one cost keeps the other defaults
@@ -405,13 +485,7 @@ class RollingRunner:
                 {"class": "Fillna", "kwargs": {"fields_group": "feature"}},
             ],
         )
-        kwargs.setdefault(
-            "learn_processors",
-            [
-                {"class": "DropnaLabel"},
-                {"class": "CSZScoreNorm", "kwargs": {"fields_group": "label"}},
-            ],
-        )
+        kwargs.setdefault("learn_processors", self.build_learn_processors())
         kwargs.update(
             {
                 "start_time": data_start,
@@ -421,6 +495,24 @@ class RollingRunner:
             }
         )
         return Alpha158FinRolling(**kwargs)
+
+    def build_learn_processors(self) -> List[dict]:
+        """Label pipeline of the train span: drop NaN, neutralise, then cross-sectionally scale.
+
+        Neutralising before ``CSZScoreNorm`` matters: the residual is what gets standardised,
+        otherwise a style-heavy label would be re-inflated by the normalisation step.
+        """
+        processors: List[dict] = [{"class": "DropnaLabel"}]
+        if self.neutralize != "none":
+            processors.append(
+                {
+                    "class": "CSNeutralize",
+                    "module_path": "qsc_predict.neutralize",
+                    "kwargs": {"fields_group": "label", "mode": self.neutralize},
+                }
+            )
+        processors.append({"class": "CSZScoreNorm", "kwargs": {"fields_group": "label"}})
+        return processors
 
     def build_model(self):
         """A fresh, untrained model; LightGBM's RNG state must not leak between windows."""
@@ -435,9 +527,16 @@ class RollingRunner:
                 "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
             },
             "strategy": {
-                "class": "TopkDropoutStrategy",
-                "module_path": "qlib.contrib.strategy.signal_strategy",
-                "kwargs": {"signal": (model, dataset), "topk": self.topk, "n_drop": self.n_drop},
+                # periodic variant: the 5-day label needs a matching cadence
+                "class": "PeriodicTopkDropoutStrategy",
+                "module_path": "qsc_predict.strategy",
+                "kwargs": {
+                    "signal": (model, dataset),
+                    "topk": self.topk,
+                    "n_drop": self.n_drop,
+                    "rebalance_days": self.rebalance_days,
+                    "only_tradable": self.only_tradable,
+                },
             },
             "backtest": {
                 "start_time": window.test_start,
@@ -515,6 +614,9 @@ class RollingRunner:
             "lookback_days": self.lookback_days,
             "topk": self.topk,
             "n_drop": self.n_drop,
+            "rebalance_days": self.rebalance_days,
+            "only_tradable": self.only_tradable,
+            "neutralize": self.neutralize,
             "handler_kwargs": self.handler_kwargs,
             "model_kwargs": self.model_kwargs,
             "windows": [asdict(w) for w in self.windows],
@@ -575,7 +677,17 @@ class RollingRunner:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Walk-forward training of Alpha158FinRolling")
     parser.add_argument("--provider-uri", default=DEFAULT_PROVIDER_URI)
-    parser.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT))
+    parser.add_argument(
+        "--output-root",
+        default=None,
+        help=f"where run_* folders go (default: {DEFAULT_OUTPUT_ROOT}); takes precedence over --run-group",
+    )
+    parser.add_argument(
+        "--run-group",
+        default=None,
+        help="sugar for --output-root <default>/<group>, e.g. --run-group baseline keeps "
+        "experiments apart so each group prunes only its own runs",
+    )
     parser.add_argument("--start-time", default="2011-01-01")
     parser.add_argument("--end-time", default=datetime.now().strftime("%Y-%m-%d"))
     parser.add_argument("--train-years", type=int, default=4)
@@ -583,14 +695,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--test-years", type=int, default=1)
     parser.add_argument("--step-years", type=int, default=1)
     parser.add_argument("--keep-runs", type=int, default=DEFAULT_KEEP_RUNS)
-    parser.add_argument("--instruments", default="all")
+    parser.add_argument("--instruments", default=DEFAULT_INSTRUMENTS)
     parser.add_argument("--num-boost-round", type=int, default=DEFAULT_MODEL_CONFIG["kwargs"]["num_boost_round"])
     parser.add_argument("--topk", type=int, default=DEFAULT_TOPK)
     parser.add_argument("--n-drop", type=int, default=DEFAULT_N_DROP)
+    parser.add_argument("--rebalance-days", type=int, default=DEFAULT_REBALANCE_DAYS)
+    parser.add_argument(
+        "--neutralize",
+        default=DEFAULT_NEUTRALIZE,
+        choices=NEUTRALIZE_CHOICES,
+        help="exposures regressed out of the label before training",
+    )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args(argv)
 
     configure_logging(args.log_level)
+    output_root = resolve_output_root(args.output_root, args.run_group)
 
     windows = build_rolling_windows(
         args.start_time,
@@ -607,12 +727,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runner = RollingRunner(
         windows=windows,
         provider_uri=args.provider_uri,
-        output_root=args.output_root,
+        output_root=output_root,
         keep_runs=args.keep_runs,
         handler_kwargs={"instruments": args.instruments},
         model_kwargs={"num_boost_round": args.num_boost_round},
         topk=args.topk,
         n_drop=args.n_drop,
+        rebalance_days=args.rebalance_days,
+        neutralize=args.neutralize,
         log_level=args.log_level,
     )
     metrics, run_dir, removed = runner.run()
