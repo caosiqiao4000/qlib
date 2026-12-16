@@ -104,5 +104,7 @@ class Alpha158FinRolling(Alpha158Fin):
 
     def get_feature_config(self):
         fields, names = super().get_feature_config()
-        r_fields, r_names = rolling_fundamental_features(FUND_FIELDS, self._fund_windows, self._fund_include)
+        # honour the parent's field selection so `fields="pb"` stays a single-factor test
+        # instead of silently rolling all four ratios
+        r_fields, r_names = rolling_fundamental_features(self.fields, self._fund_windows, self._fund_include)
         return fields + r_fields, names + r_names
