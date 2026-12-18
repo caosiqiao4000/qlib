@@ -184,19 +184,24 @@ DEFAULT_ACCOUNT = 100_000_000
 #: and left the first ~33 train days of the 300-day features NaN.
 DEFAULT_LOOKBACK_DAYS = 460
 
-#: portfolio construction defaults of the backtest
-DEFAULT_TOPK = 50
+#: portfolio construction defaults of the backtest.
+#: Chosen by a backtest-only sweep over 10 configs x 10 windows (plan.md §14.7): the
+#: 10-day cadence keeps essentially all of the 5-day gross excess (9.05 % vs 9.06 %) while
+#: halving the cost (3.79 pp -> 1.93 pp), for 7.12 % net at t_net 1.52.
+DEFAULT_TOPK = 100
 #: n_drop counts names sold per decision and qlib assumes a daily decision, so it scales
-#: with the cadence. Measured on 10 rolling windows: (5 days, 25) beats the daily
-#: baseline in 7/10 windows (+2.68 pp mean), (5 days, 5) loses (-2.60 pp).
-DEFAULT_N_DROP = 25
+#: with the cadence. n_drop = topk / 2 keeps the turnover ratio constant across cadences;
+#: lowering it further (d25 at 20 days) saved cost but lost more alpha than it saved
+#: (5.57 % vs 6.30 % net).
+DEFAULT_N_DROP = 50
 
-#: trading days between rebalances, matching the 5-day label
-DEFAULT_REBALANCE_DAYS = 5
+#: trading days between rebalances. 5 days pays 3.79 pp/yr in cost, 20 days loses 1.7 pp
+#: of gross excess to signal decay; 10 days is the knee of that trade-off.
+DEFAULT_REBALANCE_DAYS = 10
 
 #: skip names that are suspended or limit-locked when picking the rebalance basket.
-#: With a 5-day cadence a blocked sell can only be retried on the next rebalance, so a
-#: stuck position costs up to 10 trading days instead of 2 under a daily cadence.
+#: With a multi-day cadence a blocked sell can only be retried on the next rebalance, so a
+#: stuck position costs up to two cadences instead of 2 trading days under a daily cadence.
 DEFAULT_ONLY_TRADABLE = True
 
 #: exposures regressed out of the label before training.  **Off by default.**
