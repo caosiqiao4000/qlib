@@ -1162,6 +1162,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--keep-runs", type=int, default=DEFAULT_KEEP_RUNS)
     parser.add_argument("--instruments", default=DEFAULT_INSTRUMENTS)
     parser.add_argument("--num-boost-round", type=int, default=DEFAULT_MODEL_CONFIG["kwargs"]["num_boost_round"])
+    parser.add_argument(
+        "--early-stopping-rounds",
+        type=int,
+        default=DEFAULT_MODEL_CONFIG["kwargs"]["early_stopping_rounds"],
+        help="patience on the validation set; 0 disables early stopping entirely",
+    )
     parser.add_argument("--topk", type=int, default=DEFAULT_TOPK)
     parser.add_argument("--n-drop", type=int, default=DEFAULT_N_DROP)
     parser.add_argument("--rebalance-days", type=int, default=DEFAULT_REBALANCE_DAYS)
@@ -1257,7 +1263,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         keep_runs=args.keep_runs,
         handler=args.handler,
         handler_kwargs=handler_kwargs,
-        model_kwargs={"num_boost_round": args.num_boost_round},
+        model_kwargs={
+            "num_boost_round": args.num_boost_round,
+            # 0 disables; the validation MSE optimum is not the strategy's ranking objective
+            "early_stopping_rounds": args.early_stopping_rounds or None,
+        },
         topk=args.topk,
         n_drop=args.n_drop,
         rebalance_days=args.rebalance_days,
