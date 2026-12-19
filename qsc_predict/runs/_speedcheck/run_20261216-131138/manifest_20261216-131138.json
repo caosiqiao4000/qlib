@@ -1,0 +1,38 @@
+{
+  "run_id": "20261216-131138",
+  "created_at": "2026-12-16T13:22:05",
+  "provider_uri": "~/.qlib/qlib_data/cn_data_fin",
+  "keep_runs": 2,
+  "lookback_days": 460,
+  "topk": 50,
+  "n_drop": 25,
+  "rebalance_days": 5,
+  "only_tradable": true,
+  "neutralize": "none",
+  "handler": "Alpha158FinRolling",
+  "handler_kwargs": {
+    "instruments": "csi500"
+  },
+  "model_kwargs": {},
+  "windows": [
+    {
+      "index": 0,
+      "train_start": "2011-01-01",
+      "train_end": "2014-12-31",
+      "valid_start": "2015-01-01",
+      "valid_end": "2015-12-31",
+      "test_start": "2016-01-01",
+      "test_end": "2016-12-31"
+    },
+    {
+      "index": 1,
+      "train_start": "2012-01-01",
+      "train_end": "2015-12-31",
+      "valid_start": "2016-01-01",
+      "valid_end": "2016-12-31",
+      "test_start": "2017-01-01",
+      "test_end": "2017-12-31"
+    }
+  ],
+  "metrics_file": "metrics_20261216-131138.csv"
+}

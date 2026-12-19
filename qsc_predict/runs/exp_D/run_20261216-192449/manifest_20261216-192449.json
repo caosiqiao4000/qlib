@@ -1,0 +1,118 @@
+{
+  "run_id": "20261216-192449",
+  "created_at": "2026-12-16T20:04:27",
+  "provider_uri": "~/.qlib/qlib_data/cn_data_fin",
+  "keep_runs": 5,
+  "lookback_days": 460,
+  "topk": 100,
+  "n_drop": 50,
+  "rebalance_days": 20,
+  "only_tradable": true,
+  "neutralize": "none",
+  "handler": "Alpha158FinRolling",
+  "handler_kwargs": {
+    "instruments": "csi500",
+    "label_days": 5,
+    "alt_label_days": 20
+  },
+  "model_kwargs": {
+    "num_boost_round": 200
+  },
+  "windows": [
+    {
+      "index": 0,
+      "train_start": "2011-01-01",
+      "train_end": "2014-12-31",
+      "valid_start": "2015-01-01",
+      "valid_end": "2015-12-31",
+      "test_start": "2016-01-01",
+      "test_end": "2016-12-31"
+    },
+    {
+      "index": 1,
+      "train_start": "2012-01-01",
+      "train_end": "2015-12-31",
+      "valid_start": "2016-01-01",
+      "valid_end": "2016-12-31",
+      "test_start": "2017-01-01",
+      "test_end": "2017-12-31"
+    },
+    {
+      "index": 2,
+      "train_start": "2013-01-01",
+      "train_end": "2016-12-31",
+      "valid_start": "2017-01-01",
+      "valid_end": "2017-12-31",
+      "test_start": "2018-01-01",
+      "test_end": "2018-12-31"
+    },
+    {
+      "index": 3,
+      "train_start": "2014-01-01",
+      "train_end": "2017-12-31",
+      "valid_start": "2018-01-01",
+      "valid_end": "2018-12-31",
+      "test_start": "2019-01-01",
+      "test_end": "2019-12-31"
+    },
+    {
+      "index": 4,
+      "train_start": "2015-01-01",
+      "train_end": "2018-12-31",
+      "valid_start": "2019-01-01",
+      "valid_end": "2019-12-31",
+      "test_start": "2020-01-01",
+      "test_end": "2020-12-31"
+    },
+    {
+      "index": 5,
+      "train_start": "2016-01-01",
+      "train_end": "2019-12-31",
+      "valid_start": "2020-01-01",
+      "valid_end": "2020-12-31",
+      "test_start": "2021-01-01",
+      "test_end": "2021-12-31"
+    },
+    {
+      "index": 6,
+      "train_start": "2017-01-01",
+      "train_end": "2020-12-31",
+      "valid_start": "2021-01-01",
+      "valid_end": "2021-12-31",
+      "test_start": "2022-01-01",
+      "test_end": "2022-12-31"
+    },
+    {
+      "index": 7,
+      "train_start": "2018-01-01",
+      "train_end": "2021-12-31",
+      "valid_start": "2022-01-01",
+      "valid_end": "2022-12-31",
+      "test_start": "2023-01-01",
+      "test_end": "2023-12-31"
+    },
+    {
+      "index": 8,
+      "train_start": "2019-01-01",
+      "train_end": "2022-12-31",
+      "valid_start": "2023-01-01",
+      "valid_end": "2023-12-31",
+      "test_start": "2024-01-01",
+      "test_end": "2024-12-31"
+    },
+    {
+      "index": 9,
+      "train_start": "2020-01-01",
+      "train_end": "2023-12-31",
+      "valid_start": "2024-01-01",
+      "valid_end": "2024-12-31",
+      "test_start": "2025-01-01",
+      "test_end": "2025-12-31"
+    }
+  ],
+  "metrics_file": "metrics_20261216-192449.csv",
+  "importance_file": "feature_importance_20261216-192449.csv",
+  "universe": "index membership, no circ_mv floor",
+  "label_days": 5,
+  "alt_label_days": 20
+}

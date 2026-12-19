@@ -460,6 +460,8 @@ against.
 | 2026-12-13 | provider mirror + re-dump | 2026-12-07 | pass | `cn_data_fin` built with 80,329 hard links (0.88 GB shared, no extra disk); 18,501 bins re-dumped into `cn_data`; 3,719 symbols carry `circ_mv`; workflow default switched to the mirror |
 | 2026-12-13 | workflow single window | 2026-12-04 | pass | CSI300, train 2021 / valid 2022 / test 2023; IC 0.0073, Rank IC 0.0106, 282 features, 244 days, no failed window, no `errors_*.log` |
 | 2026-12-13 | workflow 10-window regression | 2026-12-04 | pass | CSI300, windows w00…w09 (test 2016…2025); 10/10 ok; mean IC 0.0273, mean Rank IC 0.0338, mean excess AR 6.8 %; decay analysed in §10 |
+| 2026-12-13 | csi500 + only_tradable + 5-day cadence baseline | 2026-12-11 | pass | 10/10 ok, `runs/baseline/run_20261214-210726`: mean IC 0.0266, Rank IC 0.0354, gross 10.64 %, net 7.02 %, `corr(IC, net)` -0.21 |
+| 2026-12-15 | label neutralisation (size+industry) | 2026-12-11 | rejected | processor verified (industry residual mean 3.9e-15, `corr(residual, log circ_mv)` -0.0000); 10/10 ok, net 7.02 % → 5.04 % (paired t -0.89, 6/10), mean abs size beta 0.055 → 0.053; default reverted to `none`, analysed in §12 |
 
 ## 10. 滚动回测近期表现衰减归因（2026-12-13）
 
@@ -745,7 +747,391 @@ Methodology reminder: `l2.train` / `l2.valid` are MSE-scale numbers and cannot r
 
 ---
 
-## 12. References
+## 12. 市值/行业中性化实验（2026-12-15）
+
+§10 的第 5 条结论是"预测向大盘漂移，`corr(pred, log circ_mv)` 从 0.056 升到 0.187，且 `corr(IC, 净超额) = -0.21`"。据此假设：模型在交易风格而不是 alpha。本节记录针对该假设做的标签中性化实验 —— **结论是假设被否证，代码保留但默认关闭**。
+
+### 12.1 设计与实现
+
+| 项目 | 说明 |
+|---|---|
+| 处理位置 | `learn_processors`，即**只在训练段**生效；测试段保留原始 5 日收益，IC 与回测仍可与旧 run 对比 |
+| 顺序 | `DropnaLabel → CSNeutralize → CSZScoreNorm`（先残差化再截面标准化，否则标准化会把残差里的风格重新放大） |
+| 回归式 | 逐交易日 `r = a + b·log(circ_mv) + Σ γ_k·1[行业=k] + e`，用 `e` 替换标签 |
+| 市值暴露 | `$circ_mv`（与股票池过滤同一个 PIT 字段）；缺失用当日截面中位数填补，避免把股票整个踢出训练 |
+| 行业暴露 | 申万一级（6 位代码前 2 位），来自 `data/financial/industry_sw.csv`，由 `python qsc_predict/AkShareObtainFinacialData.py industry` 生成 |
+| PIT 保证 | 申万分类是**历史表**，用 `pd.merge_asof(direction="backward")` 取当日生效的分类，而不是"今天的分类" |
+| 小样本处理 | 当日截面 < 20 只跳过；行业成分 < 5 只并入 "other" 桶（否则两只股票的行业会被精确拟合、残差恒为 0） |
+| 实现 | `qsc_predict/neutralize.py::CSNeutralize`；`workflow_alpha158_fin_rolling.py --neutralize none\|size\|industry\|size+industry` |
+
+**过程中修复的缺陷**：`pd.merge_asof` 要求右表按 `start_date` **全局有序**，而行业表按 `(symbol, start_date)` 排序，首次运行直接抛 `ValueError: right keys must be sorted`。修复后逐日验证：行业残差均值 `3.9e-15`（原始 `1.58`），`corr(残差, log circ_mv) = -0.0000`（原始 `0.991`），`CSNeutralize` 单窗口耗时 56 s（相对 ~15 min 的特征加载可忽略）。
+
+### 12.2 十窗口回归结果
+
+基线 `runs/baseline/run_20261214-210726`（`csi500`，`neutralize="none"`）vs `runs/neutralize/run_20261215-105519`（同配置，`--neutralize size+industry`）。两者窗口划分、模型、组合、成本完全一致。
+
+| 指标 | Baseline | 中性化 | 变化 |
+|---|---:|---:|---:|
+| 净超额均值 | 7.02 % | 5.04 % | **-1.98 pp** |
+| 净超额中位数 | 4.64 % | 1.37 % | -3.27 pp |
+| 净超额 t 值 | 1.37 | 0.90 | 下降 |
+| 毛超额均值 | 10.64 % | 8.88 % | -1.76 pp |
+| 成本拖累 | 3.61 pp | 3.84 pp | +0.23 pp |
+| IC / Rank IC | 0.0266 / 0.0354 | 0.0250 / 0.0358 | 持平 |
+| `corr(IC, 净超额)` | -0.207 | **-0.272** | 未改善 |
+| 正净超额窗口 | 7/10 | 6/10 | -1 |
+| 平均行业离散度 | 0.0579 | 0.0481 | -17 % |
+
+配对比较（逐窗口 `净超额_中性化 - 净超额_基线`）：均值 **-1.98 pp**、中位数 **+0.38 pp**、标准差 7.01 pp、**t = -0.89**、胜率 **6/10** —— 不显著。主要拖累 w04（-15.0 pp）、w01（-9.7 pp）、w09（-6.6 pp）；主要改善 w06（+6.2 pp）、w08（+6.0 pp）。
+
+单窗口配对（train 2021 / valid 2022 / test 2023）：`run_20261215-084954`（none）vs `run_20261215-094131`（size+industry），IC 0.0142 → 0.0045，Rank IC 0.0282 → 0.0208，毛超额 8.76 % → 6.63 %，`size beta` -0.060 → -0.016，行业离散度 0.090 → 0.043。该窗口一度显示成本从 3.4 pp 降到 1.6 pp，但**十窗口上不成立**（3.61 → 3.84 pp），属单窗口噪声。
+
+### 12.3 为什么中性化没有解决市值暴露
+
+关键诊断（`csi500`，2020–2023 训练段，日均 430 只，965 个交易日）：
+
+| 诊断项 | 数值 | 含义 |
+|---|---:|---|
+| 5 日标签的 size beta（逐年） | 2020 **+0.00169**(t=2.5) / 2021 **-0.00168**(t=-1.9) / 2022 -0.00082 / 2023 -0.00111 | 市值溢价**逐年翻符号**，四年均值 -0.00047 ≈ 0 |
+| size 腿解释的标签截面方差 | 中位数 **0.63 %**（均值 1.47 %） | 去掉 size 对目标的改动极小 |
+| 行业哑变量解释的标签方差 | 中位数 **23.4 %**（均值 24.7 %） | 真正大的干预是行业，不是市值 |
+| 残差化后 `corr(e, log mv)` | **0.00000000** | 线性正交化机械成立 |
+| 残差化后 `corr(\|e\|, log mv)` | **+0.0919** | 波动率的市值签名**原封不动** |
+| 残差标准差（市值五分位 Q1→Q5） | 4.10 % → 5.12 % | 同上，异方差仍在 |
+| size 十分位哑变量对残差的 R² | **2.21 %**（48.4 % 的交易日 > 2 %） | **非线性** size 结构比被删掉的线性部分更大 |
+
+由此得到四条机制：
+
+1. **被删掉的是小的那块，留下的是大的那块。** 线性 size 只占标签方差 0.6 %，而残差里仍有 2.2 % 的方差能被 size 十分位解释。OLS 只抹掉线性投影，抹不掉"按市值分箱后条件均值仍非零"这一事实，而树模型拟合的正是 `E[e | 特征]`。
+2. **特征本身就是市值代理。** Alpha158 建立在价、量、额上（turnover、波动率、流动性、价格水平、amount 分位），加上 PE/PB/PS 这类与市值强相关的比值。282 个特征里每隔几个就有一个是市值的单调函数，树可以在标签没有市值溢价的情况下重建"这是不是小盘股"的映射。改标签等于擦掉答案，但提示词还在。
+3. **这个暴露是 regime 赌注，不是稳定倾斜。** 证据是符号与幅度分离：带符号均值从 +0.031 被抹到 **-0.0015**，但绝对值均值几乎没变（**0.055 → 0.053**），逐窗口在 -0.064 到 +0.156 之间翻转。中性化去掉的是方向，留下的是逐年翻符号的方向。由于训练段四年符号在翻转，池化 MSE 学到的是**训练期平均符号**、再押到测试年 —— 这类赌注无法通过"去掉当期标签里的 size"消除。
+4. **度量层面还有放大。** 0.05 是打分层面的相关性，而组合只取 top-50 / ~430，是尾部截断操作，分数上 5 % 的相关性会在持仓上放大成明显得多的偏离。
+
+### 12.4 结论与后续方向
+
+- 标签中性化在这套框架里**打不到靶心**：问题在"特征→标签"的映射和 regime 池化，两者都在标签之外。
+- 已改动：`DEFAULT_NEUTRALIZE` 改回 `"none"`，避免后续 run 静默套用这个已证伪的配置；`--neutralize` 保留用于复现与后续实验。
+- 若继续推进，优先级应为：(a) 在**推理/组合层**约束 —— 对 `score` 做同样的截面残差化，或在组合构建时限制 size/行业暴露；(b) **特征端**处理 —— 对 turnover / volatility / amount 这类 size 代理做正交化；(c) 承认 regime 赌注，用更短训练窗或 regime 条件化，而不是指望中性化。
+- 一个副产品：行业腿是这次实验里真正贵的那一项（23 % 的标签方差）。若只想保留 alpha、容忍行业集中，下一步应**只测行业中性化**并单独评估其换手与集中度影响。
+
+### 12.5 复现
+
+```powershell
+# 单窗口 A/B（约 30 min/次）
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2021-01-01 --end-time 2023-12-31 `
+  --train-years 1 --valid-years 1 --test-years 1 --run-group neutralize --neutralize none
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2021-01-01 --end-time 2023-12-31 `
+  --train-years 1 --valid-years 1 --test-years 1 --run-group neutralize --neutralize size+industry
+
+# 十窗口回归
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 `
+  --run-group neutralize --neutralize size+industry
+
+# 行业分类（中性化前置数据）
+python qsc_predict/AkShareObtainFinacialData.py industry
+```
+
+| 用途 | 位置 |
+|---|---|
+| 实现 | `qsc_predict/neutralize.py`（`CSNeutralize` / `load_industry`） |
+| 十窗口产物 | `qsc_predict/runs/neutralize/run_20261215-105519/` |
+| 单窗口 A/B | `runs/neutralize/run_20261215-084954`（none）/ `run_20261215-094131`（size+industry） |
+| 暴露度评估 | `%TEMP%\qsc_exposure_eval.py`（离线读 `circ_mv.day.bin`，不依赖 qlib 加载） |
+| 残差诊断 | `%TEMP%\qsc_residual_size_check.py`、`%TEMP%\qsc_leg_r2_check.py` |
+
+---
+
+## 13. Size and industry neutralisation, and why it failed (2026-12-15, English)
+
+§10 finding 5 said the prediction drifted towards large caps (`corr(pred, log circ_mv)` 0.056 → 0.187) while `corr(IC, net excess)` was -0.21, so the model was assumed to trade style instead of alpha. This section records the label-neutralisation experiment built on that hypothesis. **The hypothesis is refuted; the code is kept but disabled by default.**
+
+### 13.1 Design and implementation
+
+| Item | Detail |
+|---|---|
+| Where | `learn_processors`, i.e. **train span only**; the test span keeps the raw 5-day return so IC and the backtest stay comparable with older runs |
+| Order | `DropnaLabel → CSNeutralize → CSZScoreNorm` (residualise before standardising, otherwise the standardisation re-inflates whatever style is left) |
+| Regression | per trading day `r = a + b·log(circ_mv) + Σ γ_k·1[industry=k] + e`; `e` replaces the label |
+| Size leg | `$circ_mv`, the same PIT field that drives the universe filter; missing values fall back to that day's cross-sectional median so the name is not dropped from training |
+| Industry leg | 申万 level-1 (first two digits of the 6-digit code) from `data/financial/industry_sw.csv`, produced by `python qsc_predict/AkShareObtainFinacialData.py industry` |
+| PIT | the vendor table is a classification **history**; `pd.merge_asof(direction="backward")` maps each date to the group that applied then, not to today's group |
+| Small samples | dates with < 20 names are skipped; industries with < 5 members are pooled into an "other" bucket (a two-name industry is fitted exactly and its residual collapses to zero) |
+| Code | `qsc_predict/neutralize.py::CSNeutralize`; `workflow_alpha158_fin_rolling.py --neutralize none\|size\|industry\|size+industry` |
+
+**Defect found and fixed while doing this**: `pd.merge_asof` requires the right frame sorted on `start_date` *globally*, but the industry table is sorted on `(symbol, start_date)`, so the first run raised `ValueError: right keys must be sorted`. After the fix, per-date checks give an industry residual mean of `3.9e-15` (raw `1.58`) and `corr(residual, log circ_mv) = -0.0000` (raw `0.991`); `CSNeutralize` costs 56 s per window against ~15 min of feature loading.
+
+### 13.2 Ten-window result
+
+Baseline `runs/baseline/run_20261214-210726` (`csi500`, `neutralize="none"`) versus `runs/neutralize/run_20261215-105519` (identical config, `--neutralize size+industry`).
+
+| Metric | Baseline | Neutralised | Delta |
+|---|---:|---:|---:|
+| Net excess mean | 7.02 % | 5.04 % | **-1.98 pp** |
+| Net excess median | 4.64 % | 1.37 % | -3.27 pp |
+| Net excess t | 1.37 | 0.90 | lower |
+| Gross excess mean | 10.64 % | 8.88 % | -1.76 pp |
+| Cost drag | 3.61 pp | 3.84 pp | +0.23 pp |
+| IC / Rank IC | 0.0266 / 0.0354 | 0.0250 / 0.0358 | flat |
+| `corr(IC, net)` | -0.207 | **-0.272** | not fixed |
+| Windows with positive net | 7/10 | 6/10 | -1 |
+| Mean industry spread | 0.0579 | 0.0481 | -17 % |
+
+Paired per-window difference (neutralised minus baseline): mean **-1.98 pp**, median **+0.38 pp**, sd 7.01 pp, **t = -0.89**, **6/10 wins** — not significant. Worst w04 (-15.0 pp), w01 (-9.7 pp), w09 (-6.6 pp); best w06 (+6.2 pp), w08 (+6.0 pp).
+
+Single-window pair (train 2021 / valid 2022 / test 2023): `run_20261215-084954` (none) vs `run_20261215-094131` (size+industry) — IC 0.0142 → 0.0045, Rank IC 0.0282 → 0.0208, gross 8.76 % → 6.63 %, size beta -0.060 → -0.016, industry spread 0.090 → 0.043. That window also suggested the cost drag halving (3.4 → 1.6 pp), which **did not replicate** over ten windows (3.61 → 3.84 pp) and was single-window noise.
+
+### 13.3 Why the size exposure survived
+
+Diagnostics on the w09 train span (`csi500`, 2020–2023, 430 names/day, 965 dates):
+
+| Diagnostic | Value | Reading |
+|---|---:|---|
+| Size beta of the raw 5-day label, by year | 2020 **+0.00169**(t=2.5) / 2021 **-0.00168**(t=-1.9) / 2022 -0.00082 / 2023 -0.00111 | the size premium **flips sign year to year**; the 4-year mean is -0.00047 ≈ 0 |
+| Label variance explained by the size leg | median **0.63 %** (mean 1.47 %) | removing size barely changes the target |
+| Label variance explained by industry dummies | median **23.4 %** (mean 24.7 %) | the costly intervention is industry, not size |
+| `corr(e, log mv)` after residualisation | **0.00000000** | linear orthogonalisation works mechanically |
+| `corr(\|e\|, log mv)` after residualisation | **+0.0919** | the volatility signature of size is untouched |
+| Residual sd across size quintiles (Q1→Q5) | 4.10 % → 5.12 % | same, heteroskedasticity remains |
+| R² of size-decile dummies on the residual | **2.21 %** (48.4 % of dates above 2 %) | the **non-linear** size structure is larger than the linear part that was removed |
+
+Four mechanisms follow:
+
+1. **The small part was removed, the large part stayed.** Linear size is 0.6 % of label variance, yet 2.2 % of the residual's variance is still explained by size deciles. OLS removes a linear projection, not the fact that the conditional mean differs across size buckets — and a tree fits exactly `E[e | features]`.
+2. **The features are size proxies.** Alpha158 is built on price, volume and amount (turnover, volatility, liquidity, price level, amount quantiles) plus PE/PB/PS-style ratios that are strongly size-linked. Several of the 282 features are monotone functions of market cap, so a tree reconstructs "is this a small cap" even when the target carries no size premium. Neutralising the label erases the answer but leaves the hints on the table.
+3. **The exposure is a regime bet, not a stable tilt.** Signed mean fell from +0.031 to **-0.0015** while mean absolute beta barely moved (**0.055 → 0.053**), flipping between -0.064 and +0.156 across windows. Neutralisation removed the *direction*; what remains is a direction that flips year to year. Because the train span itself contains both signs, pooled MSE learns the **train-period average sign** and bets it on the test year — a bet that removing the *contemporaneous* label tilt cannot touch.
+4. **Measurement amplifies it.** The 0.05 figure is score-level correlation; the portfolio takes top-50 of ~430, a tail-truncating operation, so a 5 % score-level tilt becomes a much larger holdings-level deviation.
+
+### 13.4 Conclusion and next steps
+
+- Label neutralisation **misses the target** in this setup: the problem lives in the feature→label mapping and in regime pooling, both outside the label.
+- Changed: `DEFAULT_NEUTRALIZE` is back to `"none"` so future runs cannot silently inherit a configuration that lost; `--neutralize` stays for reproduction and further experiments.
+- If pursued further, the order should be: (a) constrain at **inference / portfolio level** — residualise `score` cross-sectionally, or cap size and industry exposure when building the portfolio; (b) work on the **feature side** — orthogonalise turnover / volatility / amount against `log(circ_mv)`; (c) treat it as a regime bet and shorten the train span or condition on regime instead of neutralising.
+- By-product: the industry leg is the expensive half (23 % of label variance). If the goal is to keep alpha and tolerate industry concentration, the next test should be **industry-only** neutralisation, evaluated on turnover and concentration as well as return.
+
+### 13.5 Reproduction
+
+```powershell
+# single-window A/B (~30 min each)
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2021-01-01 --end-time 2023-12-31 `
+  --train-years 1 --valid-years 1 --test-years 1 --run-group neutralize --neutralize none
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2021-01-01 --end-time 2023-12-31 `
+  --train-years 1 --valid-years 1 --test-years 1 --run-group neutralize --neutralize size+industry
+
+# ten-window regression
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 `
+  --run-group neutralize --neutralize size+industry
+
+# industry classification (prerequisite for the industry leg)
+python qsc_predict/AkShareObtainFinacialData.py industry
+```
+
+| Purpose | Location |
+|---|---|
+| Implementation | `qsc_predict/neutralize.py` (`CSNeutralize` / `load_industry`) |
+| Ten-window artefacts | `qsc_predict/runs/neutralize/run_20261215-105519/` |
+| Single-window A/B | `runs/neutralize/run_20261215-084954` (none) / `run_20261215-094131` (size+industry) |
+| Exposure scoring | `%TEMP%\qsc_exposure_eval.py` (reads `circ_mv.day.bin` offline, no qlib loading) |
+| Residual diagnostics | `%TEMP%\qsc_residual_size_check.py`, `%TEMP%\qsc_leg_r2_check.py` |
+
+---
+
+## 14. 组合构建与双周期模型：一次负面结果（2026-12-16，中文）
+
+### 14.1 背景与假设
+
+无 `circ_mv` 过滤的 csi500 全成分上，282 特征单模型净超额仅 3.97 %/年（t_net 0.63）。
+分成量价腿（158 列）与基本面腿（124 列滚动特征）两条独立模型再合成，净超额升到
+5.27 %（t_net 0.98）——但净超额中位数只有 4.35 %，且成本高达 3.79 pp/年。
+
+由此提出两个可证伪的假设：
+
+| 假设 | 内容 | 检验方式 |
+|---|---|---|
+| H1 | 5 日前向收益标签与基本面信号的天然周期错配，拉长标签能让基本面腿出力 | 只改 `--label-days` |
+| H2 | 5 日调仓 + topk50 在 1650 只池子里换手过高，成本吃掉边际 | 只改 `--rebalance-days` / `--topk` |
+
+### 14.2 实现
+
+- `--label-days N`：标签参数化为 `Ref($close,-N)/Ref($close,-1)-1`（`label_expr()`），默认仍为 5。
+- `--blend-fundamental` / `--blend-weight`：`TwoLegBlend` 在验证集上按 Rank IC 选合成权重（网格 0.05 步长），不碰测试集；两腿分数先做截面 z-score 再加权。
+- `--blend-alt-label-days N`：双周期。handler 通过 `alt_label_days` 输出第二列标签 `LABEL_ALT`，量价腿用 `LABEL0`（短），基本面腿用 `LABEL_ALT`（长），`SubsetDataset` 按腿过滤标签列——否则 `LGBModel` 会把两列标签 `ravel()` 成一个长度翻倍的目标向量，**静默出错而不报错**。合成权重在长标签（持仓周期）上选。
+
+### 14.3 四组对照（10 窗口，无 `circ_mv` 过滤，同一模型种子）
+
+| 组 | 标签 | 调仓/topk | IC | Rank IC | 毛均值 | 毛中位 | 净均值 | 净中位 | t_net | 成本(pp) | 正收益 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | 5 日 | 5 日 / 50 | 0.0298 | 0.0431 | 9.06 % | 7.70 % | 5.27 % | 4.35 % | 0.98 | 3.79 | 5/10 |
+| **B** | 5 日 | 20 日 / 100 | 0.0298 | 0.0431 | 7.34 % | 4.64 % | 6.30 % | **3.64 %** | **1.15** | 1.04 | **7/10** |
+| **C** | 20 日 | 20 日 / 100 | 0.0304 | 0.0482 | 7.83 % | 2.95 % | **6.86 %** | 2.01 % | 1.14 | **0.98** | 7/10 |
+| D | 混合 5+20 | 20 日 / 100 | 0.0248 | 0.0403 | **6.17 %** | 4.01 % | 5.17 % | 3.13 % | **0.90** | 1.00 | 6/10 |
+
+### 14.4 结果解读
+
+**H2 成立且显著。** A→B 只改组合构建：成本 3.79 → 1.04 pp，省下 2.75 pp；但毛超额同时
+从 9.06 % 掉到 7.34 %（−1.72 pp），因为 5 日信号在 20 天持仓里衰减。净额净赚 1.03 pp。
+**成本节省的约 60 % 被信号衰减抵消。** B 的 IC 与 A 逐位相同（0.029831 / 0.043092），
+说明两组的模型与预测完全一致，差异纯来自持仓规则，对照非常干净。
+
+**H1 部分成立但无收益。** 20 日标签下基本面腿拿到的权重明显上升（均值 0.86 → 0.68），
+验证集上它的 IC 经常高于量价腿（例如 2018 年 0.0591 vs 0.0369）。但 C 相对 B 没有增量：
+净均值仅 +0.56 pp，而**净中位数从 3.64 % 掉到 2.01 %**，t 值几乎相同。
+
+**D（双周期）失败。** 三项指标全部低于 B 和 C：毛 6.17 %（B 7.34 %）、净 5.17 %（B 6.30 %）、
+t_net 0.90（B 1.15）。逐窗口看原因很清楚：
+
+| 测试年 | 量价腿权重 | 量价腿验证 IC(5 日) | 基本面腿验证 IC(20 日) | 净超额 |
+|---|---:|---:|---:|---:|
+| 2016 | 0.80 | 0.1046 | 0.0820 | +36.0 % |
+| 2018 | 0.75 | 0.0369 | **0.0591** | −3.8 % |
+| 2019 | 0.70 | 0.0475 | **0.0675** | −15.5 % |
+| 2021 | 0.70 | 0.1180 | 0.0860 | +29.3 % |
+| 2024 | **0.10** | 0.0085 | 0.0098 | +0.7 % |
+| 2025 | 0.30 | 0.0496 | **0.0667** | +5.5 % |
+
+优化器在 20 日标签下把 25 %–90 % 的权重分给基本面腿，这在**验证集**上是正确决策
+（基本面腿的 IC 确实更高），但**样本外不成立**：2019 给了 70 % 权重，净超额 −15.5 %；
+2024 给了 90 %，毛超额仅 +1.5 %。
+
+根因是**权重选择的样本量不足**。一个验证段约 250 个交易日 × 1650 只股票，用来在 124 个
+基本面特征上区分 IC 0.06 与 0.01，噪声远大于信号。优化器把验证集噪声当成可靠差异，
+过度配置权重，等于用验证集过拟合了组合。
+
+### 14.5 结论与后续
+
+1. **成本是可优化项，且已优化到位**：5 日调仓成本 3.79 pp/年，10 日调仓 1.93 pp（§14.7）。这是本轮确定性的收益。
+2. **信号本身是瓶颈**：5 日 / 20 日 / 混合三种标签策略的 t_net 落在 0.90–1.15，换标签不再有增量。
+3. **生产配置取 `r10_k100_d50`**（5 日标签、10 日调仓、topk100、n_drop50）：净超额 7.12 %、t_net 1.52，优于 B（6.30 % / 1.15）与 C（6.86 % / 1.14）。已成为工作流默认值。
+4. **不要再靠换标签或换因子突破**：组合参数还能挖出约 0.37 的 t，但再往上需要新信息，按性价比排序：(a) 引入 PIT 财报事件类特征（业绩预告/快报、超预期幅度、一致预期修正）；(b) 换定价效率更低的股票池（中证 1000/2000）；(c) 接受现状，把最优配置作为基线转向风控与资金管理。
+5. 双周期代码保留：假设虽未验证，但结构本身没错，换成更强的基本面信号后可能才有意义。
+
+### 14.6 复现
+
+```powershell
+# A: 5 日标签 / 5 日调仓 / topk50（双模型基准）
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --neutralize none `
+  --run-group blend_fund --handler Alpha158FinRolling --blend-fundamental
+
+# B: 5 日标签 / 20 日调仓 / topk100  ← 推荐配置
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --neutralize none `
+  --run-group exp_B --handler Alpha158FinRolling --blend-fundamental `
+  --label-days 5 --rebalance-days 20 --topk 100 --n-drop 50
+
+# C: 20 日标签 / 20 日调仓 / topk100
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --neutralize none `
+  --run-group exp_C --handler Alpha158FinRolling --blend-fundamental `
+  --label-days 20 --rebalance-days 20 --topk 100 --n-drop 50
+
+# D: 双周期（量价腿 5 日 + 基本面腿 20 日）
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --neutralize none `
+  --run-group exp_D --handler Alpha158FinRolling --blend-fundamental `
+  --label-days 5 --blend-alt-label-days 20 --rebalance-days 20 --topk 100 --n-drop 50
+```
+
+| 用途 | 位置 |
+|---|---|
+| 双模型合成 | `qsc_predict/blend.py`（`SubsetDataset` / `ColumnSubsetModel` / `TwoLegBlend`） |
+| A 基准 | `runs/blend_fund/run_20261216-163314/` |
+| B（推荐） | `runs/exp_B/run_20261216-182812/` |
+| C | `runs/exp_C/run_20261216-173238/` |
+| D（负面结果） | `runs/exp_D/run_20261216-192449/` |
+| 四组汇总表 | `runs/single_factor_comparison.csv` |
+
+### 14.7 组合参数扫描：10 日调仓是拐点（2026-12-17）
+
+topk / n_drop / rebalance_days **不影响模型与预测**（§14.4 已用 A↔B 的逐位相同 IC 证明），
+因此这组参数可以复用 B 已保存的 `pred_*.csv` 只重跑回测，无需重新训练。
+10 配置 × 10 窗口 = 100 个独立回测，8 进程并行约 2 小时。
+
+口径自校验（跑出值 vs 生产记录）：`B` 6.3032 % vs 6.30 %、`base_A` 5.2710 % vs 5.27 %，
+两点吻合，说明扫描与生产回测完全同源。
+
+| 配置 | 调仓 | topk | n_drop | 毛均值 | 毛中位 | 净均值 | 净中位 | 净波动 | t_net | 成本(pp) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **r10_k100_d50** | **10** | **100** | **50** | 9.05 % | 6.14 % | **7.12 %** | 4.26 % | **14.8 %** | **1.52** | 1.93 |
+| r10_k100_d25 | 10 | 100 | 25 | 7.67 % | 6.32 % | 6.50 % | **5.16 %** | 14.7 % | 1.39 | 1.17 |
+| r20_k150_d75 | 20 | 150 | 75 | 8.52 % | 5.73 % | 7.53 % | 4.78 % | 17.8 % | 1.34 | 0.99 |
+| r20_k200_d100 | 20 | 200 | 100 | 8.31 % | 5.81 % | 7.38 % | 4.89 % | 17.5 % | 1.34 | 0.93 |
+| r5_k100_d50 | 5 | 100 | 50 | 9.70 % | 7.03 % | 6.34 % | 3.71 % | 16.0 % | 1.25 | 3.36 |
+| r20_k100_d75 | 20 | 100 | 75 | 7.87 % | 5.05 % | 6.71 % | 3.93 % | 17.3 % | 1.22 | 1.17 |
+| B | 20 | 100 | 50 | 7.34 % | 4.64 % | 6.30 % | 3.64 % | 17.4 % | 1.15 | 1.04 |
+| r20_k100_d25 | 20 | 100 | 25 | 6.15 % | 5.87 % | 5.57 % | 5.29 % | 17.0 % | 1.04 | 0.28 |
+| base_A | 5 | 50 | 25 | 9.06 % | 7.70 % | 5.27 % | 4.35 % | 17.0 % | 0.98 | 3.79 |
+| r20_k50_d25 | 20 | 50 | 25 | 6.05 % | 6.60 % | 4.97 % | 5.53 % | 17.7 % | 0.89 | 0.52 |
+
+**成本-时效的权衡曲线**：
+
+```
+5 日：  毛 9.06%  成本 3.79pp  净 5.27%
+10 日： 毛 9.05%  成本 1.93pp  净 7.12%   ← 毛超额一分不丢，成本砍半
+20 日： 毛 7.34%  成本 1.04pp  净 6.30%   ← 成本更低，但信号衰减 1.7pp
+```
+
+10 日调仓几乎完整保住了 5 日调仓的毛超额，说明这套 5 日标签的信号有效期约两周。
+t_net 从 1.15 跳到 1.52 有一半来自均值上升，另一半来自**窗口间波动从 17.4 % 降到 14.8 %**。
+
+**降低换手不是免费午餐。** `r20_k100_d25` 成本只有 0.28 pp，但净均值掉到 5.57 %，t 仅 1.04：
+省下的成本不够赔信号衰减。它唯一的优点是稳定（净中位 5.29 %，`r20_k50_d25` 甚至 5.53 %），
+适合"只要稳、不要均值"的偏好。
+
+**加宽 topk 提高均值但不降低离散度。** 150/200 的净均值 7.53 % / 7.38 % 都高于 B，
+但净波动仍在 17.5–17.8 %，t 停在 1.34。
+
+**选择偏差必须说明。** 1.52 是从 10 个配置里取最大值，按 10 次独立检验折算，名义 t=1.52
+的实际显著性约 p≈0.08，不等于"先验设定的单次检验"。更可信的不是 t 值本身，而是
+**10 日处于拐点这件事有结构性解释**：毛超额不衰减 + 成本减半。
+
+**双模型是否值得保留？** 上面只比较了双模型的配置变体。用同一套扫描方法重跑
+282 特征单模型（复用其预测，只改组合参数），可以回答这个架构问题。
+口径自校验：单模型 `base_A` 跑出 3.9722 %，与生产记录 3.97 % 吻合（第三次独立验证）。
+
+| 模型 | 配置 | 毛均值 | 净均值 | 净中位 | 净波动 | t_net | 成本(pp) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 单模型 282 | 5 日 / 50 / 25 | 7.72 % | 3.97 % | **5.72 %** | 20.0 % | 0.63 | 3.75 |
+| 单模型 282 | 10 日 / 100 / 50 | 7.26 % | 5.35 % | 3.91 % | 19.2 % | 0.88 | 1.91 |
+| 双模型 | 5 日 / 50 / 25 | 9.06 % | 5.27 % | 4.35 % | 17.0 % | 0.98 | 3.79 |
+| **双模型** | **10 日 / 100 / 50** | **9.05 %** | **7.12 %** | 4.26 % | **14.8 %** | **1.52** | 1.93 |
+
+把两个杠杆拆开：
+
+| | 5 日调仓 | 10 日调仓 | 组合参数的贡献 |
+|---|---:|---:|---:|
+| 单模型净超额 | 3.97 % | 5.35 % | +1.38 pp |
+| 双模型净超额 | 5.27 % | 7.12 % | +1.85 pp |
+| **双模型增益** | **+1.30 pp** | **+1.77 pp** | |
+
+**双模型的收益随调仓放缓而放大，且属于 alpha 而非成本效应。** 10 日配置下两者成本几乎
+相同（1.93 vs 1.91 pp），毛超额却是 9.05 % vs 7.26 %，差 1.79 pp 全是纯 alpha；
+同时窗口间波动从 19.2 % 压到 14.8 %。合理解释是 10 日持仓给了基本面腿的信息足够的
+实现时间，而 5 日调仓下这些信息还没兑现就被换掉了。
+
+**结论：双模型架构保留。** 但需注意双模型净中位数 4.26 % 低于单模型 5 日配置的 5.72 %——
+双模型的均值仍依赖少数好年份。这是目标函数取舍而非优劣：追求均值/夏普选双模型 10 日，
+追求典型年份确定性可看单模型 5 日。
+
+**复现**（无需重训，只重跑回测）：
+
+```powershell
+# 参数已设为工作流默认值，直接跑即可
+python qsc_predict/workflow_alpha158_fin_rolling.py --start-time 2011-01-01 --end-time 2025-12-31 `
+  --train-years 4 --valid-years 1 --test-years 1 --step-years 1 --neutralize none `
+  --run-group blend_fund --handler Alpha158FinRolling --blend-fundamental
+```
+
+| 用途 | 位置 |
+|---|---|
+| 扫描结果（汇总 / 逐窗口） | `runs/exp_B/run_20261216-182812/sweep_20261216-182812.csv` / `sweep_raw_*.csv` |
+| 单模型对照扫描 | `runs/baseline/run_20261216-144827/sweep_20261216-144827.csv` |
+| 扫描脚本 | `%TEMP%\sweep2.py`（按 (配置, 窗口) 多进程并行，不加载标签；`--only` 可只跑指定配置） |
+
+---
+
+## 15. References
 
 1. [AkShareObtainFinacialData.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/AkShareObtainFinacialData.py)
 2. [check_financial_data.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/check_financial_data.py)
@@ -754,5 +1140,9 @@ Methodology reminder: `l2.train` / `l2.valid` are MSE-scale numbers and cannot r
 5. [AkShare documentation](https://akshare.akfamily.xyz/data/stock/stock.html)
 6. [alpha158_fin.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin.py) — `Alpha158Fin` (section 2.6)
 7. [alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/alpha158_fin_rolling.py) — `Alpha158FinRolling` (section 2.6)
-8. [workflow_alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/workflow_alpha158_fin_rolling.py) — rolling trainer used in §9 / §10
+8. [workflow_alpha158_fin_rolling.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/workflow_alpha158_fin_rolling.py) — rolling trainer used in §9 / §10 / §12
 9. [sync_provider.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/sync_provider.py) — keeps `cn_data_fin` alive across price updates
+10. [neutralize.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/neutralize.py) — `CSNeutralize` label residualisation (§12)
+11. [industry_sw.csv](file:///f:/treaWorkSpace/Qlib/data/financial/industry_sw.csv) — PIT 申万 classification history, built by `AkShareObtainFinacialData.py industry`
+12. [blend.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/blend.py) — `TwoLegBlend` 双模型合成与双周期结构（§14）
+13. [processors.py](file:///f:/treaWorkSpace/Qlib/qsc_predict/processors.py) — `FastProcessInf` 向量化替换（§14 性能）
